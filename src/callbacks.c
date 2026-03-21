@@ -1331,9 +1331,9 @@ void on_menu_select_all1_activate(GtkMenuItem *menuitem, gpointer user_data)
 	{
 		g_signal_emit_by_name(focusw, "select-all", TRUE);
 	}
-	/* special case for Select All in the VTE widget */
+	/* special case for Select All in any VTE terminal widget */
 #ifdef HAVE_VTE
-	else if (vte_info.have_vte && focusw == vte_config.vte)
+	else if (vte_info.have_vte && vte_is_terminal_widget(focusw))
 	{
 		vte_select_all();
 	}
@@ -2140,7 +2140,7 @@ static void on_hpaned1_position_notify(GObject *object, GParamSpec *pspec, gpoin
 }
 
 
-static void on_vpaned1_position_notify(GObject *object, GParamSpec *pspec, gpointer data)
+void on_vpaned1_position_notify(GObject *object, GParamSpec *pspec, gpointer data)
 {
 	GtkPaned *vpaned = GTK_PANED(ui_lookup_widget(main_widgets.window, "vpaned1"));
 	GtkAllocation allocation;

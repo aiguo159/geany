@@ -639,6 +639,8 @@ static void save_dialog_prefs(GKeyFile *config)
 		VteConfig *vc = &vte_config;
 		gchar *tmp_string;
 
+		g_key_file_set_integer(config, "VTE", "terminal_count",
+			(gint) vte_get_terminal_count());
 		g_key_file_set_string(config, "VTE", "font", vc->font);
 		g_key_file_set_boolean(config, "VTE", "scroll_on_key", vc->scroll_on_key);
 		g_key_file_set_boolean(config, "VTE", "scroll_on_out", vc->scroll_on_out);
@@ -717,6 +719,8 @@ static void save_ui_session(GKeyFile *config)
 		ui_prefs.geometry[4] = (wstate & GDK_WINDOW_STATE_MAXIMIZED) ? 1 : 0;
 		g_key_file_set_integer_list(config, PACKAGE, "geometry", ui_prefs.geometry, 5);
 	}
+	ui_layout_save(config);
+	ui_layout_save_user_layouts(config);
 }
 
 static void write_config_file(ConfigPayload payload)
@@ -1010,6 +1014,9 @@ static void load_dialog_prefs(GKeyFile *config)
 			/* fallback to root */
 			vte_info.dir = g_strdup("/");
 
+		vte_info.terminal_count = utils_get_setting_integer(config, "VTE", "terminal_count", 1);
+		if (vte_info.terminal_count < 1)
+			vte_info.terminal_count = 1;
 		vc->shell = utils_get_setting_string(config, "VTE", "shell", shell);
 		vc->font = utils_get_setting_string(config, "VTE", "font", GEANY_DEFAULT_FONT_EDITOR);
 		vc->scroll_on_key = utils_get_setting_boolean(config, "VTE", "scroll_on_key", TRUE);
@@ -1191,6 +1198,27 @@ static void load_ui_session(GKeyFile *config)
 				(GEANY_MSGWIN_HEIGHT + GEANY_WINDOW_DEFAULT_HEIGHT - 440));
 
 	g_free(geo);
+	ui_layout_restore(config);
+	ui_layout_load_user_layouts(config);
+
+	/* Phase 6: pick a default layout for upgrade/first-run.
+	 * If active_layout was already loaded by ui_layout_load_user_layouts, the paned tree
+	 * was already built correctly by ui_layout_restore() — no need to re-apply from spec.
+	 * Only apply a spec when there is no saved active_layout (upgrade from old Geany). */
+	{
+		const gchar *active = ui_layout_get_active_name();
+		if (!active || !*active) {
+			/* No saved layout name — upgrade path: choose based on old msgwin_orientation pref */
+			const gchar *default_layout =
+				(interface_prefs.msgwin_orientation == GTK_ORIENTATION_VERTICAL)
+				? "1-2" : "3-column";
+			ui_layout_switch_to_named(default_layout);
+		}
+		/* Named or "unsaved" layout: paned tree already restored by ui_layout_restore(),
+		 * component assignments already loaded — nothing more to do.
+		 * For named layouts, ui_layout_restore_positions() is called implicitly
+		 * when the user switches layouts (via ui_layout_switch_to_named). */
+	}
 }
 
 
@@ -1455,6 +1483,9 @@ void configuration_apply_settings(void)
 		ui_menubar_show_hide(FALSE);
 
 	msgwin_show_hide_tabs();
+
+	/* Initialize the View > Layout menu after the window is realized */
+	ui_layout_menu_init();
 }
 
 

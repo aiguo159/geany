@@ -97,6 +97,63 @@ typedef struct GeanyMainWidgets
 }
 GeanyMainWidgets;
 
+typedef struct _GeanyPanel GeanyPanel;
+
+typedef struct _GeanyComponent
+{
+	gchar *id;
+	gchar *name;
+	GtkWidget *widget;      /* Main content */
+	GtkWidget *tab_label;   /* Label widget for the notebook tab */
+	GeanyPanel *parent;     /* Panel it currently belongs to */
+} GeanyComponent;
+
+struct _GeanyPanel
+{
+	gchar *name;
+	GtkWidget *notebook;
+	GList *components;      /* List of GeanyComponent attached to this panel */
+	gboolean is_editor_panel; /* TRUE if it's the editor panel */
+};
+
+GeanyComponent *ui_component_new(const gchar *id, const gchar *name, GtkWidget *widget, GtkWidget *tab_label);
+void ui_component_free(GeanyComponent *comp);
+
+GeanyPanel *ui_panel_new(GtkWidget *notebook, gboolean is_editor_panel, const gchar *name);
+void ui_panel_free(GeanyPanel *panel);
+
+void ui_panel_add_component(GeanyPanel *panel, GeanyComponent *comp);
+void ui_panel_remove_component(GeanyPanel *panel, GeanyComponent *comp);
+void ui_component_move_to_panel(GeanyComponent *comp, GeanyPanel *new_panel);
+GeanyPanel *ui_panel_split(GeanyPanel *panel, gboolean horizontal, gboolean insert_after);
+void ui_panel_check_empty(GeanyPanel *panel);
+
+void ui_layout_save(GKeyFile *config);
+void ui_layout_restore(GKeyFile *config);
+gboolean ui_layout_apply_spec(const gchar *spec);
+void ui_layout_menu_init(void);
+void ui_layout_save_user_layouts(GKeyFile *config);
+void ui_layout_load_user_layouts(GKeyFile *config);
+
+const gchar *ui_layout_get_active_name(void);
+GList *ui_layout_get_all_names(void);
+gboolean ui_layout_is_predefined(const gchar *name);
+gboolean ui_layout_delete_user(const gchar *name);
+gboolean ui_layout_add_user(const gchar *name, const gchar *spec, gchar **error_msg);
+void ui_layout_switch_to_named(const gchar *name);
+gboolean ui_layout_restore_positions(const gchar *name);
+
+extern GList *all_panels;
+extern GeanyPanel *panel_sidebar;
+extern GeanyPanel *panel_editor;
+extern GeanyPanel *panel_msgwindow;
+
+extern GeanyComponent *comp_symbols;
+extern GeanyComponent *comp_documents;
+extern GeanyComponent *comp_status;
+extern GeanyComponent *comp_compiler;
+extern GeanyComponent *comp_messages;
+extern GeanyComponent *comp_scribble;
 
 #define GEANY_STOCK_SAVE_ALL "geany-save-all"
 #define GEANY_STOCK_CLOSE_ALL "geany-close-all"

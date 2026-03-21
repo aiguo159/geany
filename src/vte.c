@@ -57,13 +57,24 @@
 VteInfo vte_info = { FALSE, FALSE, FALSE, NULL, NULL };
 VteConfig vte_config;
 
-static GPid pid = 0;
-static gboolean clean = TRUE;
 static GModule *module = NULL;
 static struct VteFunctions *vf;
 static gchar *gtk_menu_key_accel = NULL;
-static GtkWidget *terminal_label = NULL;
-static guint terminal_label_update_source = 0;
+
+/* Per-terminal instance state */
+typedef struct
+{
+	GtkWidget *vte;
+	GtkWidget *hbox;          /* container (vte + scrollbar) added to the notebook */
+	GtkWidget *menu;          /* right-click popup menu */
+	GtkWidget *label;         /* notebook tab label widget */
+	GPid       pid;
+	gboolean   clean;         /* no unread output / untouched prompt */
+	guint      label_update_source;
+} VteTerminalTab;
+
+static GPtrArray *vte_terminals = NULL;   /* GPtrArray of VteTerminalTab* */
+static guint vte_terminal_counter = 0;    /* monotonically increasing label counter */
 
 /* use vte wordchars to select paths */
 static const gchar VTE_WORDCHARS[] = "-A-Za-z0-9,./?%&#:_";
@@ -138,7 +149,11 @@ struct VteFunctions
 };
 
 
-static void create_vte(void);
+static VteTerminalTab *vte_create_terminal(void);
+static VteTerminalTab *vte_tab_from_widget(GtkWidget *vte_widget);
+static void vte_close_tab(VteTerminalTab *tab);
+static void on_msgwin_switch_page_vte(GtkNotebook *notebook, GtkWidget *page,
+									  guint page_num, gpointer user_data);
 static void vte_start(GtkWidget *widget);
 static void vte_restart(GtkWidget *widget);
 static gboolean vte_button_pressed(GtkWidget *widget, GdkEventButton *event, gpointer user_data);
@@ -146,7 +161,7 @@ static gboolean vte_keyrelease_cb(GtkWidget *widget, GdkEventKey *event, gpointe
 static gboolean vte_keypress_cb(GtkWidget *widget, GdkEventKey *event, gpointer data);
 static gboolean vte_register_symbols(GModule *module);
 static void vte_popup_menu_clicked(GtkMenuItem *menuitem, gpointer user_data);
-static GtkWidget *vte_create_popup_menu(void);
+static GtkWidget *vte_create_popup_menu(VteTerminalTab *tab);
 static void vte_commit_cb(VteTerminal *vte, gchar *arg1, guint arg2, gpointer user_data);
 static void vte_drag_data_received(GtkWidget *widget, GdkDragContext *drag_context,
 								   gint x, gint y, GtkSelectionData *data, guint info, guint ltime);
@@ -159,6 +174,7 @@ enum
 	POPUP_SELECTALL,
 	POPUP_CHANGEPATH,
 	POPUP_RESTARTTERMINAL,
+	POPUP_NEWTERMINAL,
 	POPUP_PREFERENCES,
 	TARGET_UTF8_STRING = 0,
 	TARGET_TEXT,
@@ -241,10 +257,18 @@ static void on_startup_complete(G_GNUC_UNUSED GObject *dummy)
 
 	/* ensure the widget is mapped and fully initialized, so actions like pasting text work
 	 * (see https://github.com/geany/geany/issues/2813 for details) */
-	gtk_widget_realize(vte_config.vte);
+	if (vte_config.vte)
+		gtk_widget_realize(vte_config.vte);
 
 	if (doc)
 		vte_cwd((doc->real_path != NULL) ? doc->real_path : doc->file_name, FALSE);
+}
+
+
+static void on_add_new_terminal_activate(G_GNUC_UNUSED GtkMenuItem *menuitem,
+										 G_GNUC_UNUSED gpointer user_data)
+{
+	vte_add_terminal();
 }
 
 
@@ -309,42 +333,182 @@ void vte_init(void)
 		}
 	}
 
-	create_vte();
+	vte_terminals = g_ptr_array_new();
+	/* Restore previously saved terminal count (default 1). */
+	{
+		gint i;
+		gint count = MAX(1, vte_info.terminal_count);
+		for (i = 0; i < count; i++)
+			vte_create_terminal();
+	}
 
 	/* setup the F10 menu override (so it works before the widget is first realised). */
 	override_menu_key();
+
+	/* Add "New Terminal" to the Tools menu */
+	{
+		GtkWidget *tools_menu = ui_lookup_widget(main_widgets.window, "tools1_menu");
+		if (tools_menu)
+		{
+			GtkWidget *sep = gtk_separator_menu_item_new();
+			GtkWidget *item = gtk_menu_item_new_with_mnemonic(_("_New Terminal"));
+
+			gtk_widget_show(sep);
+			gtk_container_add(GTK_CONTAINER(tools_menu), sep);
+
+			gtk_widget_show(item);
+			gtk_container_add(GTK_CONTAINER(tools_menu), item);
+			g_signal_connect(item, "activate",
+				G_CALLBACK(on_add_new_terminal_activate), NULL);
+		}
+	}
+
+	/* Update vte_config.vte when the user switches to a different terminal page */
+	g_signal_connect(msgwindow.notebook, "switch-page",
+		G_CALLBACK(on_msgwin_switch_page_vte), NULL);
 
 	g_signal_connect(geany_object, "geany-startup-complete", G_CALLBACK(on_startup_complete), NULL);
 }
 
 
-static void on_vte_realize(void)
+static void on_vte_realize(GtkWidget *widget, G_GNUC_UNUSED gpointer user_data)
 {
 	/* the vte widget has to be realised before color changes take effect */
 	vte_apply_user_settings();
 }
 
 
-static gboolean vte_start_idle(G_GNUC_UNUSED gpointer user_data)
+static gboolean vte_start_idle(gpointer user_data)
 {
-	vte_start(vte_config.vte);
+	VteTerminalTab *tab = user_data;
+	vte_start(tab->vte);
 	return FALSE;
 }
 
 
-static void create_vte(void)
+static gboolean on_vte_focus_in(GtkWidget *widget, G_GNUC_UNUSED GdkEventFocus *event,
+								gpointer user_data)
 {
-	GtkWidget *vte, *scrollbar, *hbox;
+	VteTerminalTab *tab = user_data;
+	vte_config.vte  = tab->vte;
+	vte_config.menu = tab->menu;
+	return FALSE;
+}
 
-	vte_config.vte = vte = vf->vte_terminal_new();
-	scrollbar = gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL, vf->vte_terminal_get_adjustment(VTE_TERMINAL(vte)));
+
+static void on_msgwin_switch_page_vte(G_GNUC_UNUSED GtkNotebook *notebook, GtkWidget *page,
+									  G_GNUC_UNUSED guint page_num,
+									  G_GNUC_UNUSED gpointer user_data)
+{
+	guint i;
+	for (i = 0; i < vte_terminals->len; i++)
+	{
+		VteTerminalTab *tab = g_ptr_array_index(vte_terminals, i);
+		if (tab->hbox == page)
+		{
+			vte_config.vte  = tab->vte;
+			vte_config.menu = tab->menu;
+			break;
+		}
+	}
+}
+
+
+/* Look up the VteTerminalTab that owns the given vte widget. */
+static VteTerminalTab *vte_tab_from_widget(GtkWidget *vte_widget)
+{
+	guint i;
+	for (i = 0; i < vte_terminals->len; i++)
+	{
+		VteTerminalTab *tab = g_ptr_array_index(vte_terminals, i);
+		if (tab->vte == vte_widget)
+			return tab;
+	}
+	return NULL;
+}
+
+
+static void on_vte_close_terminal_activate(G_GNUC_UNUSED GtkMenuItem *menuitem,
+										   gpointer user_data)
+{
+	vte_close_tab((VteTerminalTab *) user_data);
+}
+
+
+/* Remove and destroy one terminal tab.  Updates vte_config.vte afterwards. */
+static void vte_close_tab(VteTerminalTab *tab)
+{
+	gint page_num = gtk_notebook_page_num(GTK_NOTEBOOK(msgwindow.notebook), tab->hbox);
+
+	/* stop the shell */
+	g_signal_handlers_disconnect_by_func(tab->vte, G_CALLBACK(vte_start), NULL);
+	if (tab->pid > 0)
+	{
+		kill(tab->pid, SIGINT);
+		tab->pid = 0;
+	}
+	if (tab->label_update_source > 0)
+	{
+		g_source_remove(tab->label_update_source);
+		tab->label_update_source = 0;
+	}
+
+	g_ptr_array_remove(vte_terminals, tab);
+
+	/* removing the page destroys hbox, scrollbar, vte, and label */
+	gtk_notebook_remove_page(GTK_NOTEBOOK(msgwindow.notebook), page_num);
+
+	gtk_widget_destroy(tab->menu);
+	g_object_unref(tab->menu);
+	g_free(tab);
+
+	/* update vte_config.vte to whichever tab is now current, or NULL */
+	if (vte_terminals->len > 0)
+	{
+		gint cur = gtk_notebook_get_current_page(GTK_NOTEBOOK(msgwindow.notebook));
+		GtkWidget *cur_page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(msgwindow.notebook), cur);
+		guint i;
+		for (i = 0; i < vte_terminals->len; i++)
+		{
+			VteTerminalTab *t = g_ptr_array_index(vte_terminals, i);
+			if (t->hbox == cur_page)
+			{
+				vte_config.vte  = t->vte;
+				vte_config.menu = t->menu;
+				break;
+			}
+		}
+	}
+	else
+	{
+		vte_config.vte  = NULL;
+		vte_config.menu = NULL;
+	}
+}
+
+
+/* Create one terminal tab and append it to the message-window notebook. */
+static VteTerminalTab *vte_create_terminal(void)
+{
+	VteTerminalTab *tab;
+	GtkWidget *vte, *scrollbar, *hbox;
+	gchar *label_text;
+
+	tab = g_new0(VteTerminalTab, 1);
+	tab->clean = TRUE;
+
+	vte_terminal_counter++;
+
+	tab->vte = vte = vf->vte_terminal_new();
+	scrollbar = gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL,
+		vf->vte_terminal_get_adjustment(VTE_TERMINAL(vte)));
 	gtk_widget_set_can_focus(scrollbar, FALSE);
 
-	/* create menu now so copy/paste shortcuts work */
-	vte_config.menu = vte_create_popup_menu();
-	g_object_ref_sink(vte_config.menu);
+	/* create menu now so copy/paste shortcuts work before the widget is shown */
+	tab->menu = vte_create_popup_menu(tab);
+	g_object_ref_sink(tab->menu);
 
-	hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+	hbox = tab->hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 	gtk_box_pack_start(GTK_BOX(hbox), vte, TRUE, TRUE, 0);
 	gtk_box_pack_start(GTK_BOX(hbox), scrollbar, FALSE, FALSE, 0);
 
@@ -362,33 +526,88 @@ static void create_vte(void)
 	gtk_drag_dest_set(vte, GTK_DEST_DEFAULT_ALL,
 		dnd_targets, G_N_ELEMENTS(dnd_targets), GDK_ACTION_COPY);
 
-	g_signal_connect(vte, "child-exited", G_CALLBACK(vte_start), NULL);
-	g_signal_connect(vte, "button-press-event", G_CALLBACK(vte_button_pressed), NULL);
-	g_signal_connect(vte, "event", G_CALLBACK(vte_keypress_cb), NULL);
-	g_signal_connect(vte, "key-release-event", G_CALLBACK(vte_keyrelease_cb), NULL);
-	g_signal_connect(vte, "commit", G_CALLBACK(vte_commit_cb), NULL);
-	g_signal_connect(vte, "motion-notify-event", G_CALLBACK(on_motion_event), NULL);
-	g_signal_connect(vte, "drag-data-received", G_CALLBACK(vte_drag_data_received), NULL);
+	/* pass tab as user_data so per-instance callbacks work */
+	g_signal_connect(vte, "child-exited",        G_CALLBACK(vte_start),          NULL);
+	g_signal_connect(vte, "button-press-event",  G_CALLBACK(vte_button_pressed), tab);
+	g_signal_connect(vte, "event",               G_CALLBACK(vte_keypress_cb),    NULL);
+	g_signal_connect(vte, "key-release-event",   G_CALLBACK(vte_keyrelease_cb),  tab);
+	g_signal_connect(vte, "commit",              G_CALLBACK(vte_commit_cb),      tab);
+	g_signal_connect(vte, "motion-notify-event", G_CALLBACK(on_motion_event),    NULL);
+	g_signal_connect(vte, "drag-data-received",  G_CALLBACK(vte_drag_data_received), NULL);
+	g_signal_connect(vte, "focus-in-event",      G_CALLBACK(on_vte_focus_in),    tab);
+
+	/* register in the global list before vte_start_idle so the tab can be found */
+	g_ptr_array_add(vte_terminals, tab);
+
+	/* make this the active terminal */
+	vte_config.vte  = vte;
+	vte_config.menu = tab->menu;
 
 	/* start shell on idle otherwise the initial prompt can get corrupted */
-	g_idle_add(vte_start_idle, NULL);
+	g_idle_add(vte_start_idle, tab);
+
+	if (vte_terminal_counter == 1)
+		label_text = g_strdup(_("Terminal"));
+	else
+		label_text = g_strdup_printf(_("Terminal %u"), vte_terminal_counter);
+
+	tab->label = gtk_label_new(label_text);
+	g_free(label_text);
+
+	/* Connect before show_all so the callback fires even when the notebook is
+	 * already visible (i.e. for every terminal added after the first). */
+	g_signal_connect_after(vte, "realize", G_CALLBACK(on_vte_realize), NULL);
 
 	gtk_widget_show_all(hbox);
-	terminal_label = gtk_label_new(_("Terminal"));
-	gtk_notebook_insert_page(GTK_NOTEBOOK(msgwindow.notebook), hbox, terminal_label, MSG_VTE);
 
-	g_signal_connect_after(vte, "realize", G_CALLBACK(on_vte_realize), NULL);
+	if (vte_terminal_counter == 1)
+	{
+		/* first terminal always goes at the fixed MSG_VTE slot */
+		gtk_notebook_insert_page(GTK_NOTEBOOK(msgwindow.notebook), hbox, tab->label, MSG_VTE);
+	}
+	else
+	{
+		gint page_num;
+		gtk_notebook_append_page(GTK_NOTEBOOK(msgwindow.notebook), hbox, tab->label);
+		page_num = gtk_notebook_page_num(GTK_NOTEBOOK(msgwindow.notebook), hbox);
+		gtk_notebook_set_current_page(GTK_NOTEBOOK(msgwindow.notebook), page_num);
+		msgwin_show_hide(TRUE);
+		/* If the VTE was realized synchronously during show_all (because the
+		 * notebook is already mapped), on_vte_realize may have already fired.
+		 * Call vte_apply_user_settings() unconditionally to be safe. */
+		if (gtk_widget_get_realized(vte))
+			vte_apply_user_settings();
+	}
+
+	return tab;
 }
 
 
 void vte_close(void)
 {
-	/* free the vte widget before unloading vte module
-	 * this prevents a segfault on X close window if the message window is hidden */
-	g_signal_handlers_disconnect_by_func(vte_config.vte, G_CALLBACK(vte_start), NULL);
-	gtk_widget_destroy(vte_config.vte);
-	gtk_widget_destroy(vte_config.menu);
-	g_object_unref(vte_config.menu);
+	/* free all terminal tabs before unloading the vte module;
+	 * this prevents a segfault on X close when the message window is hidden */
+	if (vte_terminals)
+	{
+		guint i;
+		for (i = 0; i < vte_terminals->len; i++)
+		{
+			VteTerminalTab *tab = g_ptr_array_index(vte_terminals, i);
+			g_signal_handlers_disconnect_by_func(tab->vte, G_CALLBACK(vte_start), NULL);
+			if (tab->pid > 0)
+				kill(tab->pid, SIGINT);
+			if (tab->label_update_source > 0)
+				g_source_remove(tab->label_update_source);
+			gtk_widget_destroy(tab->vte);
+			gtk_widget_destroy(tab->menu);
+			g_object_unref(tab->menu);
+			g_free(tab);
+		}
+		g_ptr_array_free(vte_terminals, TRUE);
+		vte_terminals = NULL;
+	}
+	vte_config.vte  = NULL;
+	vte_config.menu = NULL;
 	g_free(vte_config.shell);
 	g_free(vte_config.font);
 	g_free(vte_config.send_cmd_prefix);
@@ -403,40 +622,42 @@ void vte_close(void)
 
 static gboolean set_dirty_idle(gpointer user_data)
 {
-	gtk_widget_set_name(terminal_label, "geany-terminal-dirty");
-	terminal_label_update_source = 0;
+	VteTerminalTab *tab = user_data;
+	gtk_widget_set_name(tab->label, "geany-terminal-dirty");
+	tab->label_update_source = 0;
 	return FALSE;
 }
 
 
-static void set_clean(gboolean value)
+static void set_clean(VteTerminalTab *tab, gboolean value)
 {
-	if (clean != value)
+	if (tab->clean != value)
 	{
-		if (terminal_label)
+		if (tab->label)
 		{
-			if (terminal_label_update_source > 0)
+			if (tab->label_update_source > 0)
 			{
-				g_source_remove(terminal_label_update_source);
-				terminal_label_update_source = 0;
+				g_source_remove(tab->label_update_source);
+				tab->label_update_source = 0;
 			}
 			if (value)
-				gtk_widget_set_name(terminal_label, NULL);
+				gtk_widget_set_name(tab->label, NULL);
 			else
-				terminal_label_update_source = g_timeout_add(150, set_dirty_idle, NULL);
+				tab->label_update_source = g_timeout_add(150, set_dirty_idle, tab);
 		}
-		clean = value;
+		tab->clean = value;
 	}
 }
 
 
 static gboolean vte_keyrelease_cb(GtkWidget *widget, GdkEventKey *event, gpointer data)
 {
+	VteTerminalTab *tab = data;
 	if (ui_is_keyval_enter_or_return(event->keyval) ||
 		((event->keyval == GDK_KEY_c) && (event->state & GDK_CONTROL_MASK)))
 	{
 		/* assume any text on the prompt has been executed when pressing Enter/Return */
-		set_clean(TRUE);
+		set_clean(tab, TRUE);
 	}
 	return FALSE;
 }
@@ -466,12 +687,14 @@ static gboolean vte_keypress_cb(GtkWidget *widget, GdkEventKey *event, gpointer 
 
 static void vte_commit_cb(VteTerminal *vte, gchar *arg1, guint arg2, gpointer user_data)
 {
-	set_clean(FALSE);
+	VteTerminalTab *tab = user_data;
+	set_clean(tab, FALSE);
 }
 
 
 static void vte_start(GtkWidget *widget)
 {
+	VteTerminalTab *tab = vte_tab_from_widget(widget);
 	/* split the shell command line, so arguments will work too */
 	gchar **argv = g_strsplit(vte_config.shell, " ", -1);
 
@@ -481,48 +704,57 @@ static void vte_start(GtkWidget *widget)
 
 		if (vf->vte_terminal_spawn_sync)
 		{
+			GPid *pidp = tab ? &tab->pid : NULL;
 			if (! vf->vte_terminal_spawn_sync(VTE_TERMINAL(widget), VTE_PTY_DEFAULT,
 											  vte_info.dir, argv, env, 0, NULL, NULL,
-											  &pid, NULL, NULL))
+											  pidp, NULL, NULL))
 			{
-				pid = -1;
+				if (tab) tab->pid = -1;
 			}
 		}
 		else
 		{
-			pid = vf->vte_terminal_fork_command(VTE_TERMINAL(widget), argv[0], argv, env,
+			GPid new_pid = vf->vte_terminal_fork_command(VTE_TERMINAL(widget), argv[0], argv, env,
 												vte_info.dir, TRUE, TRUE, TRUE);
+			if (tab) tab->pid = new_pid;
 		}
 		g_strfreev(env);
 		g_strfreev(argv);
 	}
-	else
-		pid = 0; /* use 0 as invalid pid */
+	else if (tab)
+		tab->pid = 0; /* use 0 as invalid pid */
 
-	set_clean(TRUE);
+	if (tab)
+		set_clean(tab, TRUE);
 }
 
 
 static void vte_restart(GtkWidget *widget)
 {
+	VteTerminalTab *tab = vte_tab_from_widget(widget);
 	vte_get_working_directory(); /* try to keep the working directory when restarting the VTE */
-	if (pid > 0)
+	if (tab && tab->pid > 0)
 	{
-		kill(pid, SIGINT);
-		pid = 0;
+		kill(tab->pid, SIGINT);
+		tab->pid = 0;
 	}
 	vf->vte_terminal_reset(VTE_TERMINAL(widget), TRUE, TRUE);
 	vte_start(widget);
-	set_clean(TRUE);
+	if (tab)
+		set_clean(tab, TRUE);
 }
 
 
 static gboolean vte_button_pressed(GtkWidget *widget, GdkEventButton *event, gpointer user_data)
 {
+	VteTerminalTab *tab = user_data;
 	if (event->button == 3)
 	{
-		gtk_widget_grab_focus(vte_config.vte);
-		gtk_menu_popup_at_pointer(GTK_MENU(vte_config.menu), (GdkEvent *) event);
+		/* make this terminal the active one so popup actions target it */
+		vte_config.vte  = tab->vte;
+		vte_config.menu = tab->menu;
+		gtk_widget_grab_focus(widget);
+		gtk_menu_popup_at_pointer(GTK_MENU(tab->menu), (GdkEvent *) event);
 		return TRUE;
 	}
 	else if (event->button == 2)
@@ -533,15 +765,15 @@ static gboolean vte_button_pressed(GtkWidget *widget, GdkEventButton *event, gpo
 }
 
 
-static void vte_set_cursor_blink_mode(void)
+static void vte_set_cursor_blink_mode(GtkWidget *vte)
 {
 	if (vf->vte_terminal_set_cursor_blink_mode != NULL)
 		/* vte >= 0.17.1 */
-		vf->vte_terminal_set_cursor_blink_mode(VTE_TERMINAL(vte_config.vte),
+		vf->vte_terminal_set_cursor_blink_mode(VTE_TERMINAL(vte),
 			(vte_config.cursor_blinks) ? VTE_CURSOR_BLINK_ON : VTE_CURSOR_BLINK_OFF);
 	else
 		/* vte < 0.17.1 */
-		vf->vte_terminal_set_cursor_blinks(VTE_TERMINAL(vte_config.vte), vte_config.cursor_blinks);
+		vf->vte_terminal_set_cursor_blinks(VTE_TERMINAL(vte), vte_config.cursor_blinks);
 }
 
 
@@ -639,22 +871,28 @@ void vte_apply_user_settings(void)
 {
 	VteConfig *vc = &vte_config;
 	PangoFontDescription *font_desc;
+	guint i;
 
-	if (! ui_prefs.msgwindow_visible)
+	if (! ui_prefs.msgwindow_visible || !vte_terminals)
 		return;
 
-	vf->vte_terminal_set_scrollback_lines(VTE_TERMINAL(vc->vte), vc->scrollback_lines);
-	vf->vte_terminal_set_scroll_on_keystroke(VTE_TERMINAL(vc->vte), vc->scroll_on_key);
-	vf->vte_terminal_set_scroll_on_output(VTE_TERMINAL(vc->vte), vc->scroll_on_out);
 	font_desc = pango_font_description_from_string(vc->font);
-	vf->vte_terminal_set_font(VTE_TERMINAL(vc->vte), font_desc);
-	pango_font_description_free(font_desc);
-	vf->vte_terminal_set_color_foreground(VTE_TERMINAL(vc->vte), &vc->colour_fore);
-	vf->vte_terminal_set_color_bold(VTE_TERMINAL(vc->vte), &vc->colour_fore);
-	vf->vte_terminal_set_color_background(VTE_TERMINAL(vc->vte), &vc->colour_back);
-	vf->vte_terminal_set_audible_bell(VTE_TERMINAL(vc->vte), prefs.beep_on_errors);
-	vte_set_cursor_blink_mode();
 
+	for (i = 0; i < vte_terminals->len; i++)
+	{
+		VteTerminalTab *tab = g_ptr_array_index(vte_terminals, i);
+		vf->vte_terminal_set_scrollback_lines(VTE_TERMINAL(tab->vte), vc->scrollback_lines);
+		vf->vte_terminal_set_scroll_on_keystroke(VTE_TERMINAL(tab->vte), vc->scroll_on_key);
+		vf->vte_terminal_set_scroll_on_output(VTE_TERMINAL(tab->vte), vc->scroll_on_out);
+		vf->vte_terminal_set_font(VTE_TERMINAL(tab->vte), font_desc);
+		vf->vte_terminal_set_color_foreground(VTE_TERMINAL(tab->vte), &vc->colour_fore);
+		vf->vte_terminal_set_color_bold(VTE_TERMINAL(tab->vte), &vc->colour_fore);
+		vf->vte_terminal_set_color_background(VTE_TERMINAL(tab->vte), &vc->colour_back);
+		vf->vte_terminal_set_audible_bell(VTE_TERMINAL(tab->vte), prefs.beep_on_errors);
+		vte_set_cursor_blink_mode(tab->vte);
+	}
+
+	pango_font_description_free(font_desc);
 	override_menu_key();
 }
 
@@ -691,6 +929,11 @@ static void vte_popup_menu_clicked(GtkMenuItem *menuitem, gpointer user_data)
 			vte_restart(vte_config.vte);
 			break;
 		}
+		case POPUP_NEWTERMINAL:
+		{
+			vte_add_terminal();
+			break;
+		}
 		case POPUP_PREFERENCES:
 		{
 			GtkWidget *notebook, *tab_page;
@@ -709,15 +952,19 @@ static void vte_popup_menu_clicked(GtkMenuItem *menuitem, gpointer user_data)
 }
 
 
-static GtkWidget *vte_create_popup_menu(void)
+static GtkWidget *vte_create_popup_menu(VteTerminalTab *tab)
 {
 	GtkWidget *menu, *item;
-	GtkAccelGroup *accel_group;
+	/* one accel group shared across all terminal popup menus */
+	static GtkAccelGroup *accel_group = NULL;
 
 	menu = gtk_menu_new();
 
-	accel_group = gtk_accel_group_new();
-	gtk_window_add_accel_group(GTK_WINDOW(main_widgets.window), accel_group);
+	if (!accel_group)
+	{
+		accel_group = gtk_accel_group_new();
+		gtk_window_add_accel_group(GTK_WINDOW(main_widgets.window), accel_group);
+	}
 
 	item = gtk_image_menu_item_new_from_stock(GTK_STOCK_COPY, NULL);
 	gtk_widget_add_accelerator(item, "activate", accel_group,
@@ -760,6 +1007,20 @@ static GtkWidget *vte_create_popup_menu(void)
 	gtk_widget_show(item);
 	gtk_container_add(GTK_CONTAINER(menu), item);
 
+	item = gtk_menu_item_new_with_mnemonic(_("_New Terminal"));
+	gtk_widget_show(item);
+	gtk_container_add(GTK_CONTAINER(menu), item);
+	g_signal_connect(item, "activate", G_CALLBACK(vte_popup_menu_clicked), GINT_TO_POINTER(POPUP_NEWTERMINAL));
+
+	item = gtk_menu_item_new_with_mnemonic(_("_Close Terminal"));
+	gtk_widget_show(item);
+	gtk_container_add(GTK_CONTAINER(menu), item);
+	g_signal_connect(item, "activate", G_CALLBACK(on_vte_close_terminal_activate), tab);
+
+	item = gtk_separator_menu_item_new();
+	gtk_widget_show(item);
+	gtk_container_add(GTK_CONTAINER(menu), item);
+
 	item = gtk_image_menu_item_new_from_stock(GTK_STOCK_PREFERENCES, NULL);
 	gtk_widget_show(item);
 	gtk_container_add(GTK_CONTAINER(menu), item);
@@ -775,12 +1036,19 @@ static GtkWidget *vte_create_popup_menu(void)
  * on the prompt). */
 gboolean vte_send_cmd(const gchar *cmd)
 {
+	VteTerminalTab *tab;
+
 	g_return_val_if_fail(cmd != NULL, FALSE);
 
-	if (clean)
+	if (!vte_config.vte)
+		return FALSE;
+
+	tab = vte_tab_from_widget(vte_config.vte);
+
+	if (tab && tab->clean)
 	{
 		vf->vte_terminal_feed_child(VTE_TERMINAL(vte_config.vte), cmd, strlen(cmd));
-		set_clean(TRUE); /* vte_terminal_feed_child() also marks the vte as not clean */
+		set_clean(tab, TRUE); /* vte_terminal_feed_child() also marks the vte as not clean */
 		return TRUE;
 	}
 	else
@@ -793,10 +1061,13 @@ gboolean vte_send_cmd(const gchar *cmd)
  * directory in vte_info.dir. Note: vte_info.dir contains the real path. */
 const gchar *vte_get_working_directory(void)
 {
-	if (pid > 0)
+	VteTerminalTab *tab = vte_config.vte ? vte_tab_from_widget(vte_config.vte) : NULL;
+	GPid active_pid = tab ? tab->pid : 0;
+
+	if (active_pid > 0)
 	{
 		gchar  buffer[4096 + 1];
-		gchar *file = g_strdup_printf("/proc/%d/cwd", pid);
+		gchar *file = g_strdup_printf("/proc/%d/cwd", active_pid);
 		gint   length = readlink(file, buffer, sizeof(buffer));
 
 		if (length > 0 && *buffer == '/')
@@ -955,7 +1226,7 @@ void vte_append_preferences_tab(void)
 
 void vte_select_all(void)
 {
-	if (vf->vte_terminal_select_all != NULL)
+	if (vf->vte_terminal_select_all != NULL && vte_config.vte)
 		vf->vte_terminal_select_all(VTE_TERMINAL(vte_config.vte));
 }
 
@@ -1001,12 +1272,53 @@ void vte_send_selection_to_vte(void)
 
 	vf->vte_terminal_feed_child(VTE_TERMINAL(vte_config.vte), text, len);
 
-	/* show the VTE */
-	gtk_notebook_set_current_page(GTK_NOTEBOOK(msgwindow.notebook), MSG_VTE);
+	/* show the active terminal tab */
+	{
+		VteTerminalTab *active = vte_tab_from_widget(vte_config.vte);
+		gint page = active
+			? gtk_notebook_page_num(GTK_NOTEBOOK(msgwindow.notebook), active->hbox)
+			: MSG_VTE;
+		gtk_notebook_set_current_page(GTK_NOTEBOOK(msgwindow.notebook), page);
+	}
 	gtk_widget_grab_focus(vte_config.vte);
 	msgwin_show_hide(TRUE);
 
 	g_free(text);
+}
+
+
+/* Open a new terminal tab, inheriting the active terminal's working directory. */
+void vte_add_terminal(void)
+{
+	if (!vte_info.have_vte)
+		return;
+
+	/* Update vte_info.dir to the active shell's cwd before starting the new tab */
+	vte_get_working_directory();
+	vte_create_terminal();
+}
+
+
+/* Return the number of currently open terminal tabs. */
+guint vte_get_terminal_count(void)
+{
+	return vte_terminals ? vte_terminals->len : 0;
+}
+
+
+/* Return TRUE if w is one of the VTE terminal widgets (for focus/select-all checks). */
+gboolean vte_is_terminal_widget(GtkWidget *w)
+{
+	guint i;
+	if (!vte_terminals)
+		return FALSE;
+	for (i = 0; i < vte_terminals->len; i++)
+	{
+		VteTerminalTab *tab = g_ptr_array_index(vte_terminals, i);
+		if (tab->vte == w)
+			return TRUE;
+	}
+	return FALSE;
 }
 
 

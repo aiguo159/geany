@@ -397,6 +397,10 @@ static void kb_init(KbData *kbdata, GtkWidget *kb_filter_entry)
 }
 
 
+/* Forward declarations — defined with the Layout page callbacks below */
+static void prefs_layout_list_populate(GtkListStore *store);
+static gboolean layout_row_is_separator(GtkTreeModel *model, GtkTreeIter *iter, gpointer data);
+
 /* note: new 'simple' prefs should use Stash code in keyfile.c */
 static void prefs_init_dialog(void)
 {
@@ -805,6 +809,14 @@ static void prefs_init_dialog(void)
 		gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), vc->cursor_blinks);
 	}
 #endif
+
+	/* Layout page: refresh the list every time the dialog is shown */
+	{
+		GtkListStore *store = g_object_get_data(
+			G_OBJECT(ui_widgets.prefs_dialog), "layout_store");
+		if (store)
+			prefs_layout_list_populate(store);
+	}
 }
 
 
@@ -1748,6 +1760,238 @@ static void list_store_append_text(GtkListStore *list, const gchar *text)
 }
 
 
+/* -------------------------------------------------------------------------
+ * Layout page callbacks
+ * ---------------------------------------------------------------------- */
+
+/* Separator-row detection function for GtkTreeView */
+static gboolean layout_row_is_separator(GtkTreeModel *model, GtkTreeIter *iter, gpointer data)
+{
+	gboolean is_sep = FALSE;
+	gtk_tree_model_get(model, iter, 2, &is_sep, -1);
+	return is_sep;
+}
+
+/* Helper to append one row to the store */
+static void layout_store_append(GtkListStore *store, const gchar *name,
+	gboolean is_active, gboolean is_sep)
+{
+	GtkTreeIter iter;
+	gtk_list_store_append(store, &iter);
+	gtk_list_store_set(store, &iter,
+		0, name,
+		1, is_active ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL,
+		2, is_sep,
+		-1);
+}
+
+/* Populate the layout GtkListStore with all layout names, highlighting the
+ * active one in bold.  Layout groups:
+ *   [optional "(unsaved)" entry]
+ *   ---- separator ----
+ *   Predefined layouts (italic prefix "(P)" in name column)
+ *   ---- separator ---- (only when user layouts exist)
+ *   User layouts
+ */
+static void prefs_layout_list_populate(GtkListStore *store)
+{
+	gtk_list_store_clear(store);
+	const gchar *active = ui_layout_get_active_name();
+	GList *names = ui_layout_get_all_names();
+	gboolean has_user = FALSE;
+	for (GList *l = names; l; l = l->next)
+		if (!ui_layout_is_predefined((const gchar *)l->data)) { has_user = TRUE; break; }
+
+	/* "(unsaved)" entry at the top — only when the active layout is "unsaved" */
+	if (active && g_str_equal(active, "unsaved")) {
+		layout_store_append(store, _("(unsaved)"), TRUE, FALSE);
+		/* separator before predefined group */
+		layout_store_append(store, "", FALSE, TRUE);
+	}
+
+	/* Predefined layouts — prefix each name with "(*) " to distinguish them */
+	gboolean first_user_seen = FALSE;
+	for (GList *l = names; l; l = l->next) {
+		const gchar *name = (const gchar *)l->data;
+		gboolean is_predefined = ui_layout_is_predefined(name);
+
+		/* Separator between predefined and user groups */
+		if (!is_predefined && !first_user_seen && has_user) {
+			layout_store_append(store, "", FALSE, TRUE);
+			first_user_seen = TRUE;
+		}
+
+		gboolean is_active = (active && g_str_equal(active, name));
+		if (is_predefined) {
+			gchar *display = g_strdup_printf("(*) %s", name);
+			layout_store_append(store, display, is_active, FALSE);
+			g_free(display);
+		} else {
+			layout_store_append(store, name, is_active, FALSE);
+		}
+	}
+	g_list_free(names);
+}
+
+static void on_layout_help_clicked(GtkButton *button, gpointer data)
+{
+	dialogs_show_msgbox(GTK_MESSAGE_INFO,
+		_("Layout Specification Format\n\n"
+		  "Use h(...) for horizontal split and v(...) for vertical split.\n"
+		  "Panel names: SideBar, Editors, MessageWindow (these 3 are required).\n"
+		  "Additional panels: SideBar-2, MessageWindow-2, etc.\n\n"
+		  "Examples:\n"
+		  "  h(SideBar, Editors, MessageWindow)\n"
+		  "  h(SideBar, v(Editors, MessageWindow))\n"
+		  "  h(SideBar, SideBar-2, Editors, MessageWindow)\n"
+		  "  h(SideBar, SideBar-2, Editors, v(MessageWindow, MessageWindow-2))\n"
+		  "  h(v(h(SideBar, SideBar-2), SideBar-3), Editors, v(MessageWindow, MessageWindow-2))\n\n"
+		  "SideBar and MessageWindow can be hidden via the View menu.\n"
+		  "Widgets can be moved between panels via right-click > Move To."));
+}
+
+/* Extract the raw layout name from a display string (strips "(*) " prefix) */
+static gchar *layout_name_from_display(const gchar *display)
+{
+	if (display && g_str_has_prefix(display, "(*) "))
+		return g_strdup(display + 4);
+	return g_strdup(display ? display : "");
+}
+
+static void on_layout_apply_clicked(GtkButton *button, gpointer data)
+{
+	GtkTreeView *treeview = GTK_TREE_VIEW(data);
+	GtkTreeSelection *sel = gtk_tree_view_get_selection(treeview);
+	GtkTreeModel *model;
+	GtkTreeIter iter;
+	if (!gtk_tree_selection_get_selected(sel, &model, &iter)) return;
+
+	gboolean is_sep = FALSE;
+	gtk_tree_model_get(model, &iter, 2, &is_sep, -1);
+	if (is_sep) return;
+
+	gchar *display = NULL;
+	gtk_tree_model_get(model, &iter, 0, &display, -1);
+	if (!display) return;
+
+	/* Skip the "(unsaved)" pseudo-entry — it's already active */
+	if (!g_str_equal(display, _("(unsaved)"))) {
+		gchar *name = layout_name_from_display(display);
+		ui_layout_switch_to_named(name);
+		g_free(name);
+	}
+	prefs_layout_list_populate(GTK_LIST_STORE(model));
+	g_free(display);
+}
+
+static void on_layout_delete_clicked(GtkButton *button, gpointer data)
+{
+	GtkTreeView *treeview = GTK_TREE_VIEW(data);
+	GtkTreeSelection *sel = gtk_tree_view_get_selection(treeview);
+	GtkTreeModel *model;
+	GtkTreeIter iter;
+	if (!gtk_tree_selection_get_selected(sel, &model, &iter)) return;
+
+	gboolean is_sep = FALSE;
+	gtk_tree_model_get(model, &iter, 2, &is_sep, -1);
+	if (is_sep) return;
+
+	gchar *display = NULL;
+	gtk_tree_model_get(model, &iter, 0, &display, -1);
+	if (!display) return;
+
+	/* Can't delete "(unsaved)" pseudo-entry */
+	if (g_str_equal(display, _("(unsaved)"))) {
+		dialogs_show_msgbox(GTK_MESSAGE_WARNING,
+			_("The unsaved layout cannot be deleted. Switch to a named layout first."));
+		g_free(display);
+		return;
+	}
+
+	gchar *name = layout_name_from_display(display);
+	g_free(display);
+
+	if (ui_layout_is_predefined(name)) {
+		dialogs_show_msgbox(GTK_MESSAGE_WARNING,
+			_("Predefined layouts cannot be deleted."));
+		g_free(name);
+		return;
+	}
+	const gchar *active = ui_layout_get_active_name();
+	if (active && g_str_equal(active, name)) {
+		dialogs_show_msgbox(GTK_MESSAGE_WARNING,
+			_("Cannot delete the currently active layout."));
+		g_free(name);
+		return;
+	}
+
+	GtkWidget *confirm = gtk_message_dialog_new(
+		GTK_WINDOW(ui_widgets.prefs_dialog),
+		GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+		GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO,
+		_("Delete layout \"%s\"?"), name);
+	gint response = gtk_dialog_run(GTK_DIALOG(confirm));
+	gtk_widget_destroy(confirm);
+
+	if (response == GTK_RESPONSE_YES) {
+		ui_layout_delete_user(name);
+		prefs_layout_list_populate(GTK_LIST_STORE(model));
+	}
+	g_free(name);
+}
+
+static void on_layout_add_clicked(GtkButton *button, gpointer data)
+{
+	GtkTreeView *treeview = GTK_TREE_VIEW(data);
+
+	GtkWidget *dialog = gtk_dialog_new_with_buttons(_("Add Layout"),
+		GTK_WINDOW(ui_widgets.prefs_dialog),
+		GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+		GTK_STOCK_CANCEL, GTK_RESPONSE_CANCEL,
+		GTK_STOCK_OK, GTK_RESPONSE_OK,
+		NULL);
+
+	GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+	GtkWidget *table = gtk_table_new(2, 2, FALSE);
+	gtk_table_set_row_spacings(GTK_TABLE(table), 6);
+	gtk_table_set_col_spacings(GTK_TABLE(table), 6);
+	gtk_container_set_border_width(GTK_CONTAINER(table), 6);
+
+	GtkWidget *lbl_name = gtk_label_new(_("Name:"));
+	gtk_misc_set_alignment(GTK_MISC(lbl_name), 0.0, 0.5);
+	GtkWidget *entry_name = gtk_entry_new();
+
+	GtkWidget *lbl_spec = gtk_label_new(_("Spec:"));
+	gtk_misc_set_alignment(GTK_MISC(lbl_spec), 0.0, 0.5);
+	GtkWidget *entry_spec = gtk_entry_new();
+	gtk_entry_set_width_chars(GTK_ENTRY(entry_spec), 50);
+
+	gtk_table_attach(GTK_TABLE(table), lbl_name,  0, 1, 0, 1, GTK_FILL, GTK_FILL, 0, 0);
+	gtk_table_attach(GTK_TABLE(table), entry_name, 1, 2, 0, 1, GTK_EXPAND|GTK_FILL, GTK_FILL, 0, 0);
+	gtk_table_attach(GTK_TABLE(table), lbl_spec,   0, 1, 1, 2, GTK_FILL, GTK_FILL, 0, 0);
+	gtk_table_attach(GTK_TABLE(table), entry_spec, 1, 2, 1, 2, GTK_EXPAND|GTK_FILL, GTK_FILL, 0, 0);
+
+	gtk_container_add(GTK_CONTAINER(content), table);
+	gtk_widget_show_all(dialog);
+
+	while (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_OK) {
+		const gchar *name = gtk_entry_get_text(GTK_ENTRY(entry_name));
+		const gchar *spec = gtk_entry_get_text(GTK_ENTRY(entry_spec));
+		gchar *error_msg = NULL;
+		if (ui_layout_add_user(name, spec, &error_msg)) {
+			GtkTreeModel *model = gtk_tree_view_get_model(treeview);
+			prefs_layout_list_populate(GTK_LIST_STORE(model));
+			break;
+		} else {
+			dialogs_show_msgbox(GTK_MESSAGE_ERROR, "%s",
+				error_msg ? error_msg : _("Invalid layout specification."));
+			g_free(error_msg);
+			/* Keep dialog open so user can fix the error */
+		}
+	}
+	gtk_widget_destroy(dialog);
+}
+
 void prefs_show_dialog(void)
 {
 	if (ui_widgets.prefs_dialog == NULL)
@@ -1857,6 +2101,66 @@ void prefs_show_dialog(void)
 #ifdef HAVE_VTE
 		vte_append_preferences_tab();
 #endif
+
+		/* page Layout */
+		{
+			GtkWidget *notebook = ui_lookup_widget(ui_widgets.prefs_dialog, "notebook2");
+			if (notebook) {
+				GtkWidget *hbox = gtk_hbox_new(FALSE, 6);
+				gtk_container_set_border_width(GTK_CONTAINER(hbox), 6);
+
+				/* Left: scrolled list of layouts */
+				GtkWidget *scrolled = gtk_scrolled_window_new(NULL, NULL);
+				gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled),
+					GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+				gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scrolled),
+					GTK_SHADOW_IN);
+				gtk_widget_set_size_request(scrolled, 250, -1);
+
+				/* 3 columns: name (str), weight (int), is_separator (bool) */
+				GtkListStore *store = gtk_list_store_new(3, G_TYPE_STRING, G_TYPE_INT, G_TYPE_BOOLEAN);
+				GtkWidget *treeview = gtk_tree_view_new_with_model(GTK_TREE_MODEL(store));
+				gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(treeview), FALSE);
+				gtk_tree_view_set_row_separator_func(GTK_TREE_VIEW(treeview),
+					layout_row_is_separator, NULL, NULL);
+				g_object_unref(store);
+
+				GtkCellRenderer *renderer = gtk_cell_renderer_text_new();
+				GtkTreeViewColumn *col = gtk_tree_view_column_new_with_attributes(
+					_("Layout"), renderer, "text", 0, "weight", 1, NULL);
+				gtk_tree_view_append_column(GTK_TREE_VIEW(treeview), col);
+				gtk_container_add(GTK_CONTAINER(scrolled), treeview);
+				gtk_box_pack_start(GTK_BOX(hbox), scrolled, TRUE, TRUE, 0);
+
+				/* Store ref for later use */
+				g_object_set_data(G_OBJECT(ui_widgets.prefs_dialog), "layout_treeview", treeview);
+				g_object_set_data(G_OBJECT(ui_widgets.prefs_dialog), "layout_store", store);
+
+				/* Right: buttons */
+				GtkWidget *vbox = gtk_vbox_new(FALSE, 4);
+
+				GtkWidget *btn_help = gtk_button_new_with_label(_("Help"));
+				GtkWidget *btn_apply = gtk_button_new_with_label(_("Apply"));
+				GtkWidget *btn_delete = gtk_button_new_with_label(_("Delete"));
+				GtkWidget *btn_add = gtk_button_new_with_label(_("Add"));
+
+				gtk_box_pack_start(GTK_BOX(vbox), btn_help, FALSE, FALSE, 0);
+				gtk_box_pack_start(GTK_BOX(vbox), btn_apply, FALSE, FALSE, 0);
+				gtk_box_pack_start(GTK_BOX(vbox), btn_delete, FALSE, FALSE, 0);
+				gtk_box_pack_start(GTK_BOX(vbox), btn_add, FALSE, FALSE, 0);
+
+				g_signal_connect(btn_help, "clicked", G_CALLBACK(on_layout_help_clicked), NULL);
+				g_signal_connect(btn_apply, "clicked", G_CALLBACK(on_layout_apply_clicked), treeview);
+				g_signal_connect(btn_delete, "clicked", G_CALLBACK(on_layout_delete_clicked), treeview);
+				g_signal_connect(btn_add, "clicked", G_CALLBACK(on_layout_add_clicked), treeview);
+
+				gtk_box_pack_start(GTK_BOX(hbox), vbox, FALSE, FALSE, 0);
+				gtk_widget_show_all(hbox);
+
+				GtkWidget *tab_label = gtk_label_new(_("Layout"));
+				gtk_notebook_append_page(GTK_NOTEBOOK(notebook), hbox, tab_label);
+			}
+		}
 
 		ui_setup_open_button_callback(ui_lookup_widget(ui_widgets.prefs_dialog, "startup_path_button"), NULL,
 			GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, GTK_ENTRY(ui_lookup_widget(ui_widgets.prefs_dialog, "startup_path_entry")));

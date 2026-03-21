@@ -74,6 +74,28 @@ GeanyMainWidgets	main_widgets;
 UIPrefs			ui_prefs;
 UIWidgets		ui_widgets;
 
+GeanyPanel *panel_sidebar = NULL;
+GeanyPanel *panel_editor = NULL;
+GeanyPanel *panel_msgwindow = NULL;
+
+GList *all_panels = NULL;
+static GtkWidget *geany_layout_root = NULL;
+
+/* Active layout name and spec — declared early because split callbacks need them.
+ * Internal reserved name for an unsaved (dynamic/split) layout is "unsaved". */
+static gchar *active_layout_name = NULL;
+static gchar *active_layout_spec = NULL;
+
+/* Per-layout paned-position cache: layout_name → ";"-separated gint string */
+static GHashTable *layout_positions_ht = NULL;
+
+GeanyComponent *comp_symbols = NULL;
+GeanyComponent *comp_documents = NULL;
+GeanyComponent *comp_status = NULL;
+GeanyComponent *comp_compiler = NULL;
+GeanyComponent *comp_messages = NULL;
+GeanyComponent *comp_scribble = NULL;
+
 static GtkBuilder *builder = NULL;
 static GtkWidget* window1 = NULL;
 static GtkWidget* toolbar_popup_menu1 = NULL;
@@ -2551,6 +2573,98 @@ void ui_init_builder(void)
 			ui_hookup_widget(toplevel, widget, name);
 	}
 	g_slist_free(all_objects);
+
+	/* Geany UI Refactoring: Extract old layout components and rebuild dynamically */
+	GtkWidget *vpaned1 = GTK_WIDGET(gtk_builder_get_object(builder, "vpaned1"));
+	GtkWidget *notebook3 = GTK_WIDGET(gtk_builder_get_object(builder, "notebook3"));
+	GtkWidget *notebook1 = GTK_WIDGET(gtk_builder_get_object(builder, "notebook1"));
+	GtkWidget *notebook_info = GTK_WIDGET(gtk_builder_get_object(builder, "notebook_info"));
+	GtkWidget *vpaned1_parent = gtk_widget_get_parent(vpaned1);
+
+	/* Take references so they aren't destroyed when removed */
+	g_object_ref(notebook3);
+	g_object_ref(notebook1);
+	g_object_ref(notebook_info);
+
+	/* Remove notebooks from their old parents carefully */
+	if (gtk_widget_get_parent(notebook3)) gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(notebook3)), notebook3);
+	if (gtk_widget_get_parent(notebook1)) gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(notebook1)), notebook1);
+	if (gtk_widget_get_parent(notebook_info)) gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(notebook_info)), notebook_info);
+
+	/* Remove vpaned1 from the main vbox and explicitly destroy it to free the rest of the old layout */
+	gtk_container_remove(GTK_CONTAINER(vpaned1_parent), vpaned1);
+	gtk_widget_destroy(vpaned1);
+
+	/* Create the new Paned structure to host the Panel notebooks */
+	GtkWidget *main_hpaned = gtk_hpaned_new();
+	GtkWidget *main_vpaned = gtk_paned_new(interface_prefs.msgwin_orientation);
+	
+	geany_layout_root = main_hpaned;
+	
+	/* Hook up the new paned as "vpaned1" so prefs dialog can still set its orientation */
+	ui_hookup_widget(window1, main_vpaned, "vpaned1");
+	g_signal_connect(main_vpaned, "notify::position", G_CALLBACK(on_vpaned1_position_notify), NULL);
+
+	/* Setup Sidebars */
+	gtk_paned_pack1(GTK_PANED(main_hpaned), notebook3, FALSE, TRUE);
+	
+	/* Setup editor and message split */
+	gtk_paned_pack1(GTK_PANED(main_vpaned), notebook1, TRUE, TRUE);
+	gtk_paned_pack2(GTK_PANED(main_vpaned), notebook_info, FALSE, TRUE);
+
+	gtk_paned_pack2(GTK_PANED(main_hpaned), main_vpaned, TRUE, TRUE);
+
+	/* Add our new layout back to the main window container */
+	/* We need to insert it where vpaned1 was. It was at index 1 */
+	gtk_box_pack_start(GTK_BOX(vpaned1_parent), main_hpaned, TRUE, TRUE, 0);
+	gtk_box_reorder_child(GTK_BOX(vpaned1_parent), main_hpaned, 1);
+	gtk_widget_show_all(main_hpaned);
+
+	/* Release our references now that they are tucked safely in their paneds */
+	g_object_unref(notebook3);
+	g_object_unref(notebook1);
+	g_object_unref(notebook_info);
+
+	/* Register standard notebooks as GeanyPanels */
+	panel_sidebar = ui_panel_new(notebook3, FALSE, "SideBar");
+	panel_editor = ui_panel_new(notebook1, TRUE, "EditorPanel");
+	panel_msgwindow = ui_panel_new(notebook_info, FALSE, "MessagePanel");
+
+	/* Initialize components from existing Glade-created widgets */
+	comp_symbols = ui_component_new("symbols", _("Symbols"), 
+		GTK_WIDGET(gtk_builder_get_object(builder, "vbox46")), 
+		GTK_WIDGET(gtk_builder_get_object(builder, "label135")));
+	comp_documents = ui_component_new("documents", _("Documents"), 
+		GTK_WIDGET(gtk_builder_get_object(builder, "vbox47")), 
+		GTK_WIDGET(gtk_builder_get_object(builder, "label136")));
+
+	comp_status = ui_component_new("status", _("Status"), 
+		GTK_WIDGET(gtk_builder_get_object(builder, "scrolledwindow4")), 
+		GTK_WIDGET(gtk_builder_get_object(builder, "notebook_info_label_status")));
+	comp_compiler = ui_component_new("compiler", _("Compiler"), 
+		GTK_WIDGET(gtk_builder_get_object(builder, "scrolledwindow3")), 
+		GTK_WIDGET(gtk_builder_get_object(builder, "notebook_info_label_compiler")));
+	comp_messages = ui_component_new("messages", _("Messages"), 
+		GTK_WIDGET(gtk_builder_get_object(builder, "scrolledwindow5")), 
+		GTK_WIDGET(gtk_builder_get_object(builder, "notebook_info_label_msg")));
+	comp_scribble = ui_component_new("scribble", _("Scribble"), 
+		GTK_WIDGET(gtk_builder_get_object(builder, "scrolledwindow6")), 
+		GTK_WIDGET(gtk_builder_get_object(builder, "notebook_info_label_scribble")));
+
+	/* Pre-register them with their respective panels (without re-appending since they're already in there) */
+	comp_symbols->parent = panel_sidebar;
+	panel_sidebar->components = g_list_append(panel_sidebar->components, comp_symbols);
+	comp_documents->parent = panel_sidebar;
+	panel_sidebar->components = g_list_append(panel_sidebar->components, comp_documents);
+
+	comp_status->parent = panel_msgwindow;
+	panel_msgwindow->components = g_list_append(panel_msgwindow->components, comp_status);
+	comp_compiler->parent = panel_msgwindow;
+	panel_msgwindow->components = g_list_append(panel_msgwindow->components, comp_compiler);
+	comp_messages->parent = panel_msgwindow;
+	panel_msgwindow->components = g_list_append(panel_msgwindow->components, comp_messages);
+	comp_scribble->parent = panel_msgwindow;
+	panel_msgwindow->components = g_list_append(panel_msgwindow->components, comp_scribble);
 }
 
 
@@ -3241,3 +3355,1527 @@ gboolean ui_encodings_combo_box_set_active_encoding(GtkComboBox *combo, gint enc
 	}
 	return FALSE;
 }
+
+static void on_panel_change_name(GtkMenuItem *item, gpointer data) {
+	GeanyPanel *panel = (GeanyPanel *)data;
+	if (!panel) return;
+	gchar *new_name = dialogs_show_input(_("Rename Panel"), GTK_WINDOW(main_widgets.window),
+		_("Enter new name for panel:"), panel->name ? panel->name : "");
+	if (new_name && *new_name) {
+		g_free(panel->name);
+		panel->name = new_name;
+	} else {
+		g_free(new_name);
+	}
+}
+
+static void on_panel_close(GtkMenuItem *item, gpointer data) {
+	GeanyPanel *panel = (GeanyPanel *)data;
+	if (!panel || panel == panel_sidebar || panel == panel_editor || panel == panel_msgwindow) {
+		dialogs_show_msgbox(GTK_MESSAGE_ERROR, _("Cannot close standard panels."));
+		return;
+	}
+	
+	if (!panel->components) {
+		ui_panel_check_empty(panel);
+		return;
+	}
+
+	GtkWidget *dialog = gtk_dialog_new_with_buttons(_("Close Panel"), GTK_WINDOW(main_widgets.window),
+		GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+		GTK_STOCK_CANCEL, GTK_RESPONSE_CANCEL,
+		GTK_STOCK_OK, GTK_RESPONSE_OK,
+		NULL);
+
+	GtkWidget *content_area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+	GtkWidget *label = gtk_label_new(_("Select panel to move components to:"));
+	gtk_container_add(GTK_CONTAINER(content_area), label);
+	
+	GtkWidget *combo = gtk_combo_box_text_new();
+	GList *l;
+	int idx = 0, active = 0;
+	GeanyPanel *panels_array[100];
+	for (l = all_panels; l != NULL; l = l->next) {
+		GeanyPanel *p = (GeanyPanel *)l->data;
+		if (p != panel && idx < 100) {
+			gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), p->name ? p->name : _("Unnamed Panel"));
+			panels_array[idx] = p;
+			idx++;
+		}
+	}
+	if (idx > 0) gtk_combo_box_set_active(GTK_COMBO_BOX(combo), active);
+	gtk_container_add(GTK_CONTAINER(content_area), combo);
+	gtk_widget_show_all(dialog);
+
+	gint response = gtk_dialog_run(GTK_DIALOG(dialog));
+	if (response == GTK_RESPONSE_OK && idx > 0) {
+		gint sel = gtk_combo_box_get_active(GTK_COMBO_BOX(combo));
+		if (sel >= 0 && sel < idx) {
+			GeanyPanel *target = panels_array[sel];
+			GList *comps = g_list_copy(panel->components);
+			GList *c;
+			for (c = comps; c != NULL; c = c->next) {
+				GeanyComponent *comp = (GeanyComponent *)c->data;
+				ui_component_move_to_panel(comp, target);
+			}
+			g_list_free(comps);
+		}
+	}
+	gtk_widget_destroy(dialog);
+}
+
+static void on_move_to_panel_cb(GtkMenuItem *menuitem, gpointer user_data)
+{
+	GeanyComponent *comp = (GeanyComponent *)g_object_get_data(G_OBJECT(menuitem), "comp");
+	GeanyPanel *target = (GeanyPanel *)user_data;
+	if (comp && target) {
+		ui_component_move_to_panel(comp, target);
+	}
+}
+
+/* ======================================================================
+ * Position save / restore helpers
+ * ====================================================================== */
+
+/* Collect GtkPaned divider positions in DFS pre-order into arr */
+static void collect_paned_positions(GtkWidget *widget, GArray *arr)
+{
+	if (!widget) return;
+	if (GTK_IS_PANED(widget)) {
+		gint pos = gtk_paned_get_position(GTK_PANED(widget));
+		g_array_append_val(arr, pos);
+		collect_paned_positions(gtk_paned_get_child1(GTK_PANED(widget)), arr);
+		collect_paned_positions(gtk_paned_get_child2(GTK_PANED(widget)), arr);
+	}
+}
+
+/* Restore GtkPaned positions in DFS pre-order */
+static void restore_paned_positions(GtkWidget *widget, const gint *pos, gint *idx, gint n)
+{
+	if (!widget || *idx >= n) return;
+	if (GTK_IS_PANED(widget)) {
+		gtk_paned_set_position(GTK_PANED(widget), pos[(*idx)++]);
+		restore_paned_positions(gtk_paned_get_child1(GTK_PANED(widget)), pos, idx, n);
+		restore_paned_positions(gtk_paned_get_child2(GTK_PANED(widget)), pos, idx, n);
+	}
+}
+
+/* Save the current tree's paned positions under active_layout_name in the HT */
+static void layout_positions_save_current(void)
+{
+	if (!active_layout_name || !geany_layout_root) return;
+	if (!layout_positions_ht)
+		layout_positions_ht = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+
+	GArray *arr = g_array_new(FALSE, FALSE, sizeof(gint));
+	collect_paned_positions(geany_layout_root, arr);
+	if (arr->len == 0) { g_array_free(arr, TRUE); return; }
+
+	GString *s = g_string_new("");
+	for (guint i = 0; i < arr->len; i++) {
+		if (i > 0) g_string_append_c(s, ';');
+		g_string_append_printf(s, "%d", g_array_index(arr, gint, i));
+	}
+	g_array_free(arr, TRUE);
+	g_hash_table_replace(layout_positions_ht,
+		g_strdup(active_layout_name), g_string_free(s, FALSE));
+}
+
+/* Restore paned positions for the named layout from the HT into the current tree.
+ * Returns TRUE if saved positions were found and applied, FALSE if none existed. */
+gboolean ui_layout_restore_positions(const gchar *name)
+{
+	if (!layout_positions_ht || !geany_layout_root || !name) return FALSE;
+	const gchar *pos_str = g_hash_table_lookup(layout_positions_ht, name);
+	if (!pos_str || !*pos_str) return FALSE;
+
+	gchar **parts = g_strsplit(pos_str, ";", -1);
+	gint n = g_strv_length(parts);
+	gint *positions = g_new(gint, MAX(n, 1));
+	for (gint i = 0; i < n; i++)
+		positions[i] = atoi(parts[i]);
+	g_strfreev(parts);
+
+	gint idx = 0;
+	restore_paned_positions(geany_layout_root, positions, &idx, n);
+	g_free(positions);
+	return TRUE;
+}
+
+/* Set proportional default paned positions when no saved geometry is available.
+ * Recursively divides avail_w / avail_h equally for each split level. */
+static void set_default_paned_positions(GtkWidget *widget, gint avail_w, gint avail_h)
+{
+	if (!widget || !GTK_IS_PANED(widget)) return;
+	gboolean is_h = GTK_IS_HPANED(widget);
+	gint pos = is_h ? avail_w / 2 : avail_h / 2;
+	gtk_paned_set_position(GTK_PANED(widget), pos);
+	GtkWidget *c1 = gtk_paned_get_child1(GTK_PANED(widget));
+	GtkWidget *c2 = gtk_paned_get_child2(GTK_PANED(widget));
+	if (is_h) {
+		set_default_paned_positions(c1, pos, avail_h);
+		set_default_paned_positions(c2, avail_w - pos, avail_h);
+	} else {
+		set_default_paned_positions(c1, avail_w, pos);
+		set_default_paned_positions(c2, avail_w, avail_h - pos);
+	}
+}
+
+/* ======================================================================
+ * Spec generation from the current paned tree
+ * ====================================================================== */
+
+/* Returns the spec-friendly name for a panel (as used in h()/v() strings) */
+static const gchar *panel_spec_name(GeanyPanel *p)
+{
+	if (p == panel_sidebar)   return "SideBar";
+	if (p == panel_editor)    return "Editors";
+	if (p == panel_msgwindow) return "MessageWindow";
+	return p->name ? p->name : "Unknown";
+}
+
+/* Recursively write spec text for one widget node */
+static void spec_node_append(GString *str, GtkWidget *widget)
+{
+	if (!widget) return;
+	if (GTK_IS_PANED(widget)) {
+		gboolean is_h = GTK_IS_HPANED(widget);
+		g_string_append(str, is_h ? "h(" : "v(");
+		GtkWidget *c1 = gtk_paned_get_child1(GTK_PANED(widget));
+		GtkWidget *c2 = gtk_paned_get_child2(GTK_PANED(widget));
+		spec_node_append(str, c1);
+		g_string_append(str, ", ");
+		spec_node_append(str, c2);
+		g_string_append_c(str, ')');
+	} else if (GTK_IS_NOTEBOOK(widget)) {
+		for (GList *l = all_panels; l; l = l->next) {
+			GeanyPanel *p = (GeanyPanel *)l->data;
+			if (p->notebook == widget) {
+				g_string_append(str, panel_spec_name(p));
+				return;
+			}
+		}
+		g_string_append(str, "Unknown");
+	}
+}
+
+/* Generate a h()/v() spec string from the current layout tree.
+ * Caller must g_free() the result. */
+static gchar *spec_from_layout_tree(void)
+{
+	if (!geany_layout_root) return NULL;
+	GString *str = g_string_new("");
+	spec_node_append(str, geany_layout_root);
+	return g_string_free(str, FALSE);
+}
+
+/* Forward declarations used by split callbacks */
+static void serialize_layout_node(GString *str, GtkWidget *widget);
+static void rebuild_layout_menu(void);
+
+/* After a split: mark layout as "unsaved" and store a proper h()/v() spec */
+static void after_split_update_layout(void)
+{
+	if (!active_layout_name || !g_str_equal(active_layout_name, "unsaved")) {
+		g_free(active_layout_name);
+		active_layout_name = g_strdup("unsaved");
+	}
+	/* Regenerate the spec from the current tree in h()/v() format */
+	g_free(active_layout_spec);
+	active_layout_spec = spec_from_layout_tree();
+	rebuild_layout_menu();
+}
+
+static void on_split_up(GtkMenuItem *item, gpointer data) {
+	GeanyComponent *comp = (GeanyComponent *)data;
+	GeanyPanel *new_panel = ui_panel_split(comp->parent, FALSE, FALSE);
+	if (new_panel) { ui_component_move_to_panel(comp, new_panel); after_split_update_layout(); }
+}
+
+static void on_split_down(GtkMenuItem *item, gpointer data) {
+	GeanyComponent *comp = (GeanyComponent *)data;
+	GeanyPanel *new_panel = ui_panel_split(comp->parent, FALSE, TRUE);
+	if (new_panel) { ui_component_move_to_panel(comp, new_panel); after_split_update_layout(); }
+}
+
+static void on_split_left(GtkMenuItem *item, gpointer data) {
+	GeanyComponent *comp = (GeanyComponent *)data;
+	GeanyPanel *new_panel = ui_panel_split(comp->parent, TRUE, FALSE);
+	if (new_panel) { ui_component_move_to_panel(comp, new_panel); after_split_update_layout(); }
+}
+
+static void on_split_right(GtkMenuItem *item, gpointer data) {
+	GeanyComponent *comp = (GeanyComponent *)data;
+	GeanyPanel *new_panel = ui_panel_split(comp->parent, TRUE, TRUE);
+	if (new_panel) { ui_component_move_to_panel(comp, new_panel); after_split_update_layout(); }
+}
+
+/* Callback to focus a specific tab when clicked in the tab-list context menu */
+static void on_tab_list_focus_cb(GtkMenuItem *menuitem, gpointer user_data)
+{
+	GtkNotebook *notebook = GTK_NOTEBOOK(g_object_get_data(G_OBJECT(menuitem), "notebook"));
+	gint page_num = GPOINTER_TO_INT(user_data);
+	if (notebook) {
+		gtk_notebook_set_current_page(notebook, page_num);
+	}
+}
+
+static gboolean on_component_tab_button_press(GtkWidget *widget, GdkEventButton *event, gpointer data)
+{
+	/* Right click */
+	if (event->type == GDK_BUTTON_PRESS && event->button == 3)
+	{
+		GeanyComponent *comp = (GeanyComponent *)data;
+		GtkWidget *menu = gtk_menu_new();
+		GtkWidget *item;
+
+		/* --- Original Geany tab list (focus tabs in this panel) --- */
+		if (comp->parent && comp->parent->notebook) {
+			GtkNotebook *nb = GTK_NOTEBOOK(comp->parent->notebook);
+			gint n_pages = gtk_notebook_get_n_pages(nb);
+			for (gint i = 0; i < n_pages; i++) {
+				GtkWidget *page = gtk_notebook_get_nth_page(nb, i);
+				GtkWidget *tab_label = gtk_notebook_get_tab_label(nb, page);
+				const gchar *label_text = NULL;
+
+				/* Extract text from tab label (may be wrapped in event box) */
+				if (tab_label) {
+					if (GTK_IS_LABEL(tab_label)) {
+						label_text = gtk_label_get_text(GTK_LABEL(tab_label));
+					} else if (GTK_IS_CONTAINER(tab_label)) {
+						GList *children = gtk_container_get_children(GTK_CONTAINER(tab_label));
+						for (GList *c = children; c; c = c->next) {
+							if (GTK_IS_LABEL(c->data)) {
+								label_text = gtk_label_get_text(GTK_LABEL(c->data));
+								break;
+							}
+						}
+						g_list_free(children);
+					}
+				}
+
+				if (!label_text) label_text = _("Untitled");
+				item = gtk_menu_item_new_with_label(label_text);
+				g_object_set_data(G_OBJECT(item), "notebook", nb);
+				g_signal_connect(item, "activate", G_CALLBACK(on_tab_list_focus_cb),
+				                 GINT_TO_POINTER(i));
+				/* Mark current tab as insensitive */
+				if (page == comp->widget)
+					gtk_widget_set_sensitive(item, FALSE);
+				gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+			}
+
+			if (n_pages > 0) {
+				item = gtk_separator_menu_item_new();
+				gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+			}
+		}
+
+		/* --- Move To submenu --- */
+		GtkWidget *move_to_menu = gtk_menu_new();
+		item = gtk_menu_item_new_with_label(_("Move To"));
+		gtk_menu_item_set_submenu(GTK_MENU_ITEM(item), move_to_menu);
+		gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+
+		GList *l;
+		for (l = all_panels; l != NULL; l = l->next)
+		{
+			GeanyPanel *p = (GeanyPanel *)l->data;
+			GtkWidget *subitem = gtk_menu_item_new_with_label(p->name ? p->name : _("Unnamed Panel"));
+			g_object_set_data(G_OBJECT(subitem), "comp", comp);
+			g_signal_connect(subitem, "activate", G_CALLBACK(on_move_to_panel_cb), p);
+			if (comp->parent == p) gtk_widget_set_sensitive(subitem, FALSE);
+			gtk_menu_shell_append(GTK_MENU_SHELL(move_to_menu), subitem);
+		}
+
+		/* --- Split options --- */
+		item = gtk_separator_menu_item_new();
+		gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+
+		item = gtk_menu_item_new_with_label(_("Split Up"));
+		g_signal_connect(item, "activate", G_CALLBACK(on_split_up), comp);
+		gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+
+		item = gtk_menu_item_new_with_label(_("Split Down"));
+		g_signal_connect(item, "activate", G_CALLBACK(on_split_down), comp);
+		gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+
+		item = gtk_menu_item_new_with_label(_("Split Left"));
+		g_signal_connect(item, "activate", G_CALLBACK(on_split_left), comp);
+		gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+
+		item = gtk_menu_item_new_with_label(_("Split Right"));
+		g_signal_connect(item, "activate", G_CALLBACK(on_split_right), comp);
+		gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+
+		/* --- Panel Submenu --- */
+		item = gtk_separator_menu_item_new();
+		gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+
+		GtkWidget *panel_menu = gtk_menu_new();
+		item = gtk_menu_item_new_with_label(_("Panel"));
+		gtk_menu_item_set_submenu(GTK_MENU_ITEM(item), panel_menu);
+		gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+
+		if (comp->parent && comp->parent->name) {
+			item = gtk_menu_item_new_with_label(comp->parent->name);
+			gtk_widget_set_sensitive(item, FALSE);
+			gtk_menu_shell_append(GTK_MENU_SHELL(panel_menu), item);
+
+			item = gtk_separator_menu_item_new();
+			gtk_menu_shell_append(GTK_MENU_SHELL(panel_menu), item);
+		}
+
+		item = gtk_menu_item_new_with_label(_("Rename"));
+		g_signal_connect(item, "activate", G_CALLBACK(on_panel_change_name), comp->parent);
+		gtk_menu_shell_append(GTK_MENU_SHELL(panel_menu), item);
+
+		/* Close: only for non-mandatory panels */
+		if (comp->parent && comp->parent != panel_sidebar &&
+		    comp->parent != panel_editor && comp->parent != panel_msgwindow) {
+			item = gtk_separator_menu_item_new();
+			gtk_menu_shell_append(GTK_MENU_SHELL(panel_menu), item);
+
+			item = gtk_menu_item_new_with_label(_("Close"));
+			g_signal_connect(item, "activate", G_CALLBACK(on_panel_close), comp->parent);
+			gtk_menu_shell_append(GTK_MENU_SHELL(panel_menu), item);
+		}
+
+		gtk_widget_show_all(menu);
+		gtk_menu_popup_at_pointer(GTK_MENU(menu), (GdkEvent*)event);
+		return TRUE;
+	}
+	return FALSE;
+}
+
+GeanyComponent *ui_component_new(const gchar *id, const gchar *name, GtkWidget *widget, GtkWidget *tab_label)
+{
+	GeanyComponent *comp = g_new0(GeanyComponent, 1);
+	comp->id = g_strdup(id);
+	comp->name = g_strdup(name);
+	comp->widget = widget;
+	
+	/* Wrap the tab_label in an event box to capture clicks */
+	GtkWidget *ebo = gtk_event_box_new();
+	gtk_event_box_set_visible_window(GTK_EVENT_BOX(ebo), FALSE);
+	
+	/* If widget is already in a notebook, we remember it to replace the tab label */
+	GtkWidget *parent = widget ? gtk_widget_get_parent(widget) : NULL;
+	if (parent && GTK_IS_NOTEBOOK(parent) && tab_label)
+	{
+		g_object_ref(tab_label);
+		/* Replace the tab label with NULL to detach it from the notebook */
+		gtk_notebook_set_tab_label(GTK_NOTEBOOK(parent), widget, NULL);
+		/* Now tab_label is detached, we can safely add it to the event box */
+		gtk_container_add(GTK_CONTAINER(ebo), tab_label);
+		g_object_unref(tab_label);
+		/* Set event box as the new tab label */
+		gtk_notebook_set_tab_label(GTK_NOTEBOOK(parent), widget, ebo);
+	}
+	else if (tab_label)
+	{
+		GtkWidget *tl_parent = gtk_widget_get_parent(tab_label);
+		if (tl_parent)
+		{
+			g_object_ref(tab_label);
+			gtk_container_remove(GTK_CONTAINER(tl_parent), tab_label);
+			gtk_container_add(GTK_CONTAINER(ebo), tab_label);
+			g_object_unref(tab_label);
+		}
+		else
+		{
+			gtk_container_add(GTK_CONTAINER(ebo), tab_label);
+		}
+	}
+	
+	comp->tab_label = ebo;
+	gtk_widget_show_all(ebo);
+	
+	/* Add reference to avoid destruction when moving between panels */
+	if (widget)
+		g_object_ref(widget);
+	g_object_ref(ebo);
+	
+	g_signal_connect(ebo, "button-press-event", G_CALLBACK(on_component_tab_button_press), comp);
+		
+	return comp;
+}
+
+void ui_component_free(GeanyComponent *comp)
+{
+	if (!comp) return;
+	g_free(comp->id);
+	g_free(comp->name);
+	if (comp->widget)
+		g_object_unref(comp->widget);
+	if (comp->tab_label)
+		g_object_unref(comp->tab_label);
+	g_free(comp);
+}
+
+/* Callback for notebook "page-added" signal.
+ * Auto-registers late-added pages (e.g. plugin tabs, VTE terminals) as
+ * GeanyComponents so they receive our context-menu handling. */
+static void on_panel_page_added(GtkNotebook *notebook, GtkWidget *child,
+                                guint page_num, gpointer user_data)
+{
+	GeanyPanel *panel = (GeanyPanel *)user_data;
+	if (!panel) return;
+
+	/* Check if this page widget is already owned by a registered component */
+	GList *l;
+	for (l = panel->components; l != NULL; l = l->next) {
+		GeanyComponent *c = (GeanyComponent *)l->data;
+		if (c->widget == child) return; /* Already tracked */
+	}
+
+	/* Also check all_panels in case the widget belongs to another panel
+	 * (e.g. during a move operation) */
+	for (l = all_panels; l != NULL; l = l->next) {
+		GeanyPanel *p = (GeanyPanel *)l->data;
+		GList *cl;
+		for (cl = p->components; cl != NULL; cl = cl->next) {
+			GeanyComponent *c = (GeanyComponent *)cl->data;
+			if (c->widget == child) return;
+		}
+	}
+
+	/* This is a new, untracked page — wrap it as a GeanyComponent */
+	GtkWidget *existing_label = gtk_notebook_get_tab_label(notebook, child);
+	const gchar *label_text = NULL;
+
+	if (existing_label && GTK_IS_LABEL(existing_label)) {
+		label_text = gtk_label_get_text(GTK_LABEL(existing_label));
+	}
+
+	if (!label_text || !*label_text) {
+		label_text = _("Untitled");
+	}
+
+	/* Create a unique id from the label */
+	gchar *comp_id = g_strdup_printf("auto_%s_%u", label_text, page_num);
+
+	/* Build a new label widget for the event box wrapper */
+	GtkWidget *new_label = gtk_label_new(label_text);
+
+	/* Create the event-box wrapper (duplicating the approach from ui_component_new
+	 * but operating on a page that's already in the notebook) */
+	GtkWidget *ebo = gtk_event_box_new();
+	gtk_event_box_set_visible_window(GTK_EVENT_BOX(ebo), FALSE);
+	gtk_container_add(GTK_CONTAINER(ebo), new_label);
+
+	GeanyComponent *comp = g_new0(GeanyComponent, 1);
+	comp->id = comp_id;
+	comp->name = g_strdup(label_text);
+	comp->widget = child;
+	comp->tab_label = ebo;
+	comp->parent = panel;
+
+	/* Take references so the widget survives reparenting */
+	g_object_ref(child);
+	g_object_ref(ebo);
+
+	/* Replace the notebook tab label with our event-box wrapper */
+	gtk_notebook_set_tab_label(notebook, child, ebo);
+	gtk_widget_show_all(ebo);
+
+	/* Connect our right-click handler */
+	g_signal_connect(ebo, "button-press-event",
+	                 G_CALLBACK(on_component_tab_button_press), comp);
+
+	/* Register with the panel */
+	panel->components = g_list_append(panel->components, comp);
+}
+
+GeanyPanel *ui_panel_new(GtkWidget *notebook, gboolean is_editor_panel, const gchar *name)
+{
+	GeanyPanel *panel = g_new0(GeanyPanel, 1);
+	panel->name = g_strdup(name);
+	panel->notebook = notebook;
+	panel->components = NULL;
+	panel->is_editor_panel = is_editor_panel;
+	all_panels = g_list_append(all_panels, panel);
+
+	/* Ensure tabs are always visible on panel notebooks */
+	gtk_notebook_set_show_tabs(GTK_NOTEBOOK(notebook), TRUE);
+
+	/* Auto-register any late-added pages (plugins, VTE, etc.) */
+	if (!is_editor_panel) {
+		g_signal_connect(notebook, "page-added",
+		                 G_CALLBACK(on_panel_page_added), panel);
+	}
+
+	return panel;
+}
+
+void ui_panel_free(GeanyPanel *panel)
+{
+	if (!panel) return;
+	all_panels = g_list_remove(all_panels, panel);
+	g_free(panel->name);
+	g_list_free(panel->components);
+	g_free(panel);
+}
+
+void ui_panel_add_component(GeanyPanel *panel, GeanyComponent *comp)
+{
+	if (!panel || !comp) return;
+	
+	comp->parent = panel;
+	panel->components = g_list_append(panel->components, comp);
+	
+	gtk_notebook_append_page(GTK_NOTEBOOK(panel->notebook), comp->widget, comp->tab_label);
+	gtk_widget_show_all(comp->widget);
+}
+
+void ui_panel_remove_component(GeanyPanel *panel, GeanyComponent *comp)
+{
+	if (!panel || !comp || comp->parent != panel) return;
+
+	gint page_num = gtk_notebook_page_num(GTK_NOTEBOOK(panel->notebook), comp->widget);
+	if (page_num >= 0)
+		gtk_notebook_remove_page(GTK_NOTEBOOK(panel->notebook), page_num);
+		
+	panel->components = g_list_remove(panel->components, comp);
+	comp->parent = NULL;
+}
+
+void ui_component_move_to_panel(GeanyComponent *comp, GeanyPanel *new_panel)
+{
+	if (!comp || !new_panel || comp->parent == new_panel) return;
+	
+	GeanyPanel *old_panel = comp->parent;
+	
+	if (old_panel)
+		ui_panel_remove_component(old_panel, comp);
+		
+	ui_panel_add_component(new_panel, comp);
+	
+	if (old_panel)
+		ui_panel_check_empty(old_panel);
+}
+
+GeanyPanel *ui_panel_split(GeanyPanel *panel, gboolean horizontal, gboolean insert_after)
+{
+	if (!panel || !panel->notebook) return NULL;
+	
+	GtkWidget *parent_container = gtk_widget_get_parent(panel->notebook);
+	if (!parent_container) return NULL;
+	
+	/* Create the new Paned */
+	GtkWidget *paned = horizontal ? gtk_hpaned_new() : gtk_vpaned_new();
+	g_object_ref(panel->notebook);
+	
+	/* Replace the notebook in the layout hierarchy with our new paned */
+	if (GTK_IS_PANED(parent_container))
+	{
+		GtkWidget *child1 = gtk_paned_get_child1(GTK_PANED(parent_container));
+		if (child1 == panel->notebook)
+		{
+			gtk_container_remove(GTK_CONTAINER(parent_container), panel->notebook);
+			gtk_paned_pack1(GTK_PANED(parent_container), paned, TRUE, TRUE);
+		}
+		else
+		{
+			gtk_container_remove(GTK_CONTAINER(parent_container), panel->notebook);
+			gtk_paned_pack2(GTK_PANED(parent_container), paned, TRUE, TRUE);
+		}
+	}
+	else if (GTK_IS_BOX(parent_container))
+	{
+		/* In case the panel is packed directly into a box (e.g. the main vbox) */
+		gtk_container_remove(GTK_CONTAINER(parent_container), panel->notebook);
+		gtk_box_pack_start(GTK_BOX(parent_container), paned, TRUE, TRUE, 0);
+	}
+	
+	/* Create the new Panel — set minimum size so it is always visible */
+	GtkWidget *new_notebook = gtk_notebook_new();
+	gtk_notebook_set_scrollable(GTK_NOTEBOOK(new_notebook), TRUE);
+	gtk_widget_set_size_request(new_notebook, 80, 80);
+	gtk_widget_show(new_notebook);
+
+	static int split_counter = 1;
+	gchar *new_name = g_strdup_printf("%s-%d", panel->name, split_counter++);
+	GeanyPanel *new_panel = ui_panel_new(new_notebook, FALSE, new_name);
+	g_free(new_name);
+	
+	/* Pack the old and new notebooks into the new paned */
+	if (insert_after)
+	{
+		gtk_paned_pack1(GTK_PANED(paned), panel->notebook, TRUE, TRUE);
+		gtk_paned_pack2(GTK_PANED(paned), new_notebook, TRUE, TRUE);
+	}
+	else
+	{
+		gtk_paned_pack1(GTK_PANED(paned), new_notebook, TRUE, TRUE);
+		gtk_paned_pack2(GTK_PANED(paned), panel->notebook, TRUE, TRUE);
+	}
+	
+	g_object_unref(panel->notebook);
+	gtk_widget_show_all(paned);
+	
+	return new_panel;
+}
+
+void ui_panel_check_empty(GeanyPanel *panel)
+{
+	/* Never destroy the primary predefined panels */
+	if (!panel || panel == panel_sidebar || panel == panel_editor || panel == panel_msgwindow) return;
+	
+	if (panel->components == NULL)
+	{
+		GtkWidget *paned = gtk_widget_get_parent(panel->notebook);
+		if (paned && GTK_IS_PANED(paned))
+		{
+			/* Find the sibling widget that we need to promote */
+			GtkWidget *child1 = gtk_paned_get_child1(GTK_PANED(paned));
+			GtkWidget *child2 = gtk_paned_get_child2(GTK_PANED(paned));
+			GtkWidget *sibling = (child1 == panel->notebook) ? child2 : child1;
+			
+			if (sibling)
+			{
+				GtkWidget *grandparent = gtk_widget_get_parent(paned);
+				if (grandparent)
+				{
+					g_object_ref(sibling);
+					gtk_container_remove(GTK_CONTAINER(paned), sibling);
+					
+					/* Destroy the paned (and the empty notebook with it) */
+					gtk_widget_destroy(paned);
+					
+					/* Promote the sibling to the grandparent */
+					if (GTK_IS_PANED(grandparent))
+					{
+						if (gtk_paned_get_child1(GTK_PANED(grandparent)) == NULL) /* It was in child1 */
+							gtk_paned_pack1(GTK_PANED(grandparent), sibling, TRUE, TRUE);
+						else
+							gtk_paned_pack2(GTK_PANED(grandparent), sibling, TRUE, TRUE);
+					}
+					else if (GTK_IS_BOX(grandparent))
+					{
+						gtk_box_pack_start(GTK_BOX(grandparent), sibling, TRUE, TRUE, 0);
+					}
+					g_object_unref(sibling);
+				}
+			}
+		}
+		ui_panel_free(panel);
+	}
+}
+
+static void serialize_layout_node(GString *str, GtkWidget *widget) {
+	if (!widget) {
+		g_string_append(str, "NULL");
+		return;
+	}
+	if (GTK_IS_PANED(widget)) {
+		gboolean is_horiz = gtk_orientable_get_orientation(GTK_ORIENTABLE(widget)) == GTK_ORIENTATION_HORIZONTAL;
+		gint pos = gtk_paned_get_position(GTK_PANED(widget));
+		GtkWidget *child1 = gtk_paned_get_child1(GTK_PANED(widget));
+		GtkWidget *child2 = gtk_paned_get_child2(GTK_PANED(widget));
+		g_string_append_printf(str, "%c(%d,", is_horiz ? 'H' : 'V', pos);
+		serialize_layout_node(str, child1);
+		g_string_append_c(str, ',');
+		serialize_layout_node(str, child2);
+		g_string_append_c(str, ')');
+	} else if (GTK_IS_NOTEBOOK(widget)) {
+		GList *l;
+		gboolean found = FALSE;
+		for (l = all_panels; l != NULL; l = l->next) {
+			GeanyPanel *p = (GeanyPanel *)l->data;
+			if (p->notebook == widget) {
+				g_string_append_printf(str, "P:%s", p->name ? p->name : "Unnamed");
+				found = TRUE;
+				break;
+			}
+		}
+		if (!found) g_string_append(str, "NULL");
+	} else {
+		g_string_append(str, "NULL");
+	}
+}
+
+static GtkWidget *deserialize_layout_node(const gchar **ptr) {
+	if (g_str_has_prefix(*ptr, "NULL")) {
+		*ptr += 4;
+		return NULL;
+	}
+	if (**ptr == 'H' || **ptr == 'V') {
+		gboolean is_horiz = (**ptr == 'H');
+		*ptr += 2; /* Skip 'H(' or 'V(' */
+		gint pos = atoi(*ptr);
+		while (**ptr && **ptr != ',') (*ptr)++;
+		if (**ptr == ',') (*ptr)++;
+		
+		GtkWidget *child1 = deserialize_layout_node(ptr);
+		if (**ptr == ',') (*ptr)++;
+		GtkWidget *child2 = deserialize_layout_node(ptr);
+		if (**ptr == ')') (*ptr)++;
+		
+		GtkWidget *paned = is_horiz ? gtk_hpaned_new() : gtk_vpaned_new();
+		gtk_paned_set_position(GTK_PANED(paned), pos);
+		if (child1) gtk_paned_pack1(GTK_PANED(paned), child1, TRUE, TRUE);
+		if (child2) gtk_paned_pack2(GTK_PANED(paned), child2, TRUE, TRUE);
+		gtk_widget_show_all(paned);
+		return paned;
+	}
+	if (g_str_has_prefix(*ptr, "P:")) {
+		*ptr += 2;
+		GString *name = g_string_new("");
+		while (**ptr && **ptr != ',' && **ptr != ')') {
+			g_string_append_c(name, **ptr);
+			(*ptr)++;
+		}
+		GeanyPanel *panel = NULL;
+		if (g_str_equal(name->str, "SideBar")) panel = panel_sidebar;
+		else if (g_str_equal(name->str, "EditorPanel")) panel = panel_editor;
+		else if (g_str_equal(name->str, "MessagePanel")) panel = panel_msgwindow;
+		else {
+			GtkWidget *notebook = gtk_notebook_new();
+			gtk_notebook_set_scrollable(GTK_NOTEBOOK(notebook), TRUE);
+			gtk_widget_show(notebook);
+			panel = ui_panel_new(notebook, FALSE, name->str);
+		}
+		g_string_free(name, TRUE);
+		if (panel) return panel->notebook;
+	}
+	return NULL;
+}
+
+/* ======================================================================
+ * Predefined Layouts & Layout Manager
+ * ====================================================================== */
+
+typedef struct {
+	const gchar *name;
+	const gchar *spec;
+	gboolean is_predefined;
+} GeanyLayout;
+
+static const GeanyLayout predefined_layouts[] = {
+	{ "3-column", "h(SideBar, Editors, MessageWindow)", TRUE },
+	{ "1-2",      "h(SideBar, v(Editors, MessageWindow))", TRUE },
+	{ "4-column", "h(SideBar, SideBar-2, Editors, MessageWindow)", TRUE },
+	{ "5-column", "h(SideBar, SideBar-2, Editors, MessageWindow, MessageWindow-2)", TRUE },
+	{ "3-2",      "h(SideBar, SideBar-2, Editors, v(MessageWindow, MessageWindow-2))", TRUE },
+};
+#define N_PREDEFINED_LAYOUTS 5
+
+/* User-created layouts (stored as GList of GeanyLayout*) */
+static GList *user_layouts = NULL;
+
+/* Forward declarations for internal helpers used by the public API */
+static const gchar *find_layout_spec(const gchar *name);
+static gboolean validate_layout_spec(const gchar *spec, gchar **error_msg);
+
+/* Public API: return the active layout name (may be NULL or "unsaved") */
+const gchar *ui_layout_get_active_name(void)
+{
+	return active_layout_name;
+}
+
+/* Public API: return a newly-allocated GList of all layout names
+ * (predefined first, then user). Caller must g_list_free() the list
+ * but must NOT free the name strings themselves. */
+GList *ui_layout_get_all_names(void)
+{
+	GList *result = NULL;
+	for (int i = 0; i < N_PREDEFINED_LAYOUTS; i++)
+		result = g_list_append(result, (gpointer)predefined_layouts[i].name);
+	for (GList *l = user_layouts; l; l = l->next) {
+		GeanyLayout *ul = (GeanyLayout *)l->data;
+		result = g_list_append(result, (gchar *)ul->name);
+	}
+	return result;
+}
+
+/* Public API: TRUE if name is a predefined layout */
+gboolean ui_layout_is_predefined(const gchar *name)
+{
+	for (int i = 0; i < N_PREDEFINED_LAYOUTS; i++)
+		if (g_str_equal(name, predefined_layouts[i].name)) return TRUE;
+	return FALSE;
+}
+
+/* Public API: delete a user layout by name.
+ * Returns FALSE if name is predefined, is the active layout, or not found. */
+gboolean ui_layout_delete_user(const gchar *name)
+{
+	if (!name) return FALSE;
+	if (ui_layout_is_predefined(name)) return FALSE;
+	if (active_layout_name && g_str_equal(active_layout_name, name)) return FALSE;
+
+	for (GList *l = user_layouts; l; l = l->next) {
+		GeanyLayout *ul = (GeanyLayout *)l->data;
+		if (g_str_equal(ul->name, name)) {
+			user_layouts = g_list_delete_link(user_layouts, l);
+			g_free((gchar *)ul->name);
+			g_free((gchar *)ul->spec);
+			g_free(ul);
+			rebuild_layout_menu();
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* Public API: add a user layout (validates spec).
+ * Returns FALSE on error; sets *error_msg (caller must g_free). */
+gboolean ui_layout_add_user(const gchar *name, const gchar *spec, gchar **error_msg)
+{
+	if (!name || !*name || g_str_equal(name, "unsaved")) {
+		if (error_msg)
+			*error_msg = g_strdup(_("\"unsaved\" is reserved and cannot be used as a layout name."));
+		return FALSE;
+	}
+	if (find_layout_spec(name)) {
+		if (error_msg)
+			*error_msg = g_strdup_printf(_("A layout named \"%s\" already exists."), name);
+		return FALSE;
+	}
+	if (!validate_layout_spec(spec, error_msg)) return FALSE;
+
+	GeanyLayout *ul = g_new0(GeanyLayout, 1);
+	ul->name = g_strdup(name);
+	ul->spec = g_strdup(spec);
+	ul->is_predefined = FALSE;
+	user_layouts = g_list_append(user_layouts, ul);
+	rebuild_layout_menu();
+	return TRUE;
+}
+
+/* Public API: switch to a named layout (predefined or user).
+ * Saves current paned positions before switching, restores saved positions after. */
+void ui_layout_switch_to_named(const gchar *name)
+{
+	const gchar *spec = find_layout_spec(name);
+	if (!spec) return;
+
+	/* Save current layout's positions before tearing it down */
+	layout_positions_save_current();
+
+	if (ui_layout_apply_spec(spec)) {
+		g_free(active_layout_name);
+		active_layout_name = g_strdup(name);
+		g_free(active_layout_spec);
+		active_layout_spec = g_strdup(spec);
+		rebuild_layout_menu();
+
+		/* Restore saved positions for the new layout, or use proportional defaults */
+		if (!ui_layout_restore_positions(name)) {
+			gint w = 800, h = 600;
+			if (main_widgets.window)
+				gtk_window_get_size(GTK_WINDOW(main_widgets.window), &w, &h);
+			set_default_paned_positions(geany_layout_root, w, h);
+		}
+	}
+}
+
+/* Get the spec for a layout by name (checks predefined first, then user) */
+static const gchar *find_layout_spec(const gchar *name)
+{
+	for (int i = 0; i < N_PREDEFINED_LAYOUTS; i++) {
+		if (g_str_equal(name, predefined_layouts[i].name))
+			return predefined_layouts[i].spec;
+	}
+	for (GList *l = user_layouts; l; l = l->next) {
+		GeanyLayout *ul = (GeanyLayout *)l->data;
+		if (g_str_equal(name, ul->name))
+			return ul->spec;
+	}
+	return NULL;
+}
+
+/* Forward declarations for menu callbacks */
+static void on_layout_switch_activate(GtkMenuItem *item, gpointer user_data);
+static void on_layout_save_activate(GtkMenuItem *item, gpointer user_data);
+
+/* Rebuild the View > Layout submenu dynamically */
+static GtkWidget *layout_menu_item = NULL; /* top-level "Layout" menu item in View */
+
+static void rebuild_layout_menu(void)
+{
+	if (!layout_menu_item) return;
+
+	GtkWidget *submenu = gtk_menu_new();
+	GtkWidget *item;
+
+	/* "Save Current Layout" — only if current is "unsaved" */
+	if (active_layout_name && g_str_equal(active_layout_name, "unsaved")) {
+		item = gtk_menu_item_new_with_label(_("Save Current Layout..."));
+		g_signal_connect(item, "activate", G_CALLBACK(on_layout_save_activate), NULL);
+		gtk_menu_shell_append(GTK_MENU_SHELL(submenu), item);
+
+		item = gtk_separator_menu_item_new();
+		gtk_menu_shell_append(GTK_MENU_SHELL(submenu), item);
+	}
+
+	/* "Switch To" submenu */
+	GtkWidget *switch_menu = gtk_menu_new();
+	item = gtk_menu_item_new_with_label(_("Switch To"));
+	gtk_menu_item_set_submenu(GTK_MENU_ITEM(item), switch_menu);
+	gtk_menu_shell_append(GTK_MENU_SHELL(submenu), item);
+
+	/* Predefined layouts */
+	for (int i = 0; i < N_PREDEFINED_LAYOUTS; i++) {
+		item = gtk_menu_item_new_with_label(predefined_layouts[i].name);
+		g_signal_connect(item, "activate", G_CALLBACK(on_layout_switch_activate),
+		                 (gpointer)predefined_layouts[i].name);
+		if (active_layout_name && g_str_equal(active_layout_name, predefined_layouts[i].name))
+			gtk_widget_set_sensitive(item, FALSE);
+		gtk_menu_shell_append(GTK_MENU_SHELL(switch_menu), item);
+	}
+
+	/* User layouts (if any) */
+	if (user_layouts) {
+		item = gtk_separator_menu_item_new();
+		gtk_menu_shell_append(GTK_MENU_SHELL(switch_menu), item);
+
+		for (GList *l = user_layouts; l; l = l->next) {
+			GeanyLayout *ul = (GeanyLayout *)l->data;
+			item = gtk_menu_item_new_with_label(ul->name);
+			g_signal_connect(item, "activate", G_CALLBACK(on_layout_switch_activate),
+			                 (gpointer)ul->name);
+			if (active_layout_name && g_str_equal(active_layout_name, ul->name))
+				gtk_widget_set_sensitive(item, FALSE);
+			gtk_menu_shell_append(GTK_MENU_SHELL(switch_menu), item);
+		}
+	}
+
+	gtk_menu_item_set_submenu(GTK_MENU_ITEM(layout_menu_item), submenu);
+	gtk_widget_show_all(layout_menu_item);
+}
+
+/* Initialize the View > Layout menu item.
+ * Call this during UI initialization after the glade UI is built. */
+void ui_layout_menu_init(void)
+{
+	GtkWidget *view_menu = ui_lookup_widget(main_widgets.window, "menu_view1_menu");
+	if (!view_menu) return;
+
+	/* Insert a separator before the Layout item */
+	GtkWidget *sep = gtk_separator_menu_item_new();
+	gtk_menu_shell_append(GTK_MENU_SHELL(view_menu), sep);
+
+	/* Create the Layout menu item */
+	layout_menu_item = gtk_menu_item_new_with_label(_("Layout"));
+	gtk_menu_shell_append(GTK_MENU_SHELL(view_menu), layout_menu_item);
+
+	rebuild_layout_menu();
+}
+
+/* Callback: switch to a named layout */
+static void on_layout_switch_activate(GtkMenuItem *item, gpointer user_data)
+{
+	ui_layout_switch_to_named((const gchar *)user_data);
+}
+
+/* Callback: save current unsaved layout with a user-provided name */
+static void on_layout_save_activate(GtkMenuItem *item, gpointer user_data)
+{
+	gchar *name = dialogs_show_input(_("Save Layout"), GTK_WINDOW(main_widgets.window),
+		_("Enter a name for this layout:"), "");
+	if (!name || !*name) { g_free(name); return; }
+	if (g_str_equal(name, "unsaved")) {
+		dialogs_show_msgbox(GTK_MESSAGE_WARNING,
+			_("\"unsaved\" is reserved and cannot be used as a layout name."));
+		g_free(name);
+		return;
+	}
+	if (find_layout_spec(name)) {
+		dialogs_show_msgbox(GTK_MESSAGE_WARNING,
+			_("A layout with that name already exists."));
+		g_free(name);
+		return;
+	}
+
+	/* Generate a proper h()/v() spec from the current paned tree */
+	gchar *current_spec = spec_from_layout_tree();
+	if (!current_spec) { g_free(name); return; }
+
+	/* Validate the generated spec */
+	gchar *error_msg = NULL;
+	if (!validate_layout_spec(current_spec, &error_msg)) {
+		dialogs_show_msgbox(GTK_MESSAGE_ERROR, "%s", error_msg);
+		g_free(error_msg);
+		g_free(current_spec);
+		g_free(name);
+		return;
+	}
+
+	GeanyLayout *ul = g_new0(GeanyLayout, 1);
+	ul->name = name;
+	ul->spec = current_spec;
+	ul->is_predefined = FALSE;
+	user_layouts = g_list_append(user_layouts, ul);
+
+	/* Copy the current paned positions to the new layout name */
+	if (!layout_positions_ht)
+		layout_positions_ht = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	{
+		GArray *arr = g_array_new(FALSE, FALSE, sizeof(gint));
+		collect_paned_positions(geany_layout_root, arr);
+		if (arr->len > 0) {
+			GString *s = g_string_new("");
+			for (guint i = 0; i < arr->len; i++) {
+				if (i > 0) g_string_append_c(s, ';');
+				g_string_append_printf(s, "%d", g_array_index(arr, gint, i));
+			}
+			g_hash_table_replace(layout_positions_ht,
+				g_strdup(name), g_string_free(s, FALSE));
+		}
+		g_array_free(arr, TRUE);
+	}
+
+	g_free(active_layout_name);
+	active_layout_name = g_strdup(name);
+	g_free(active_layout_spec);
+	active_layout_spec = g_strdup(current_spec);
+	rebuild_layout_menu();
+}
+
+/* ======================================================================
+ * Layout Specification Parser
+ *
+ * Parses user-facing layout specs like:
+ *   "h(SideBar, v(Editors, MessageWindow))"
+ *   "h(SideBar, SideBar-2, Editors, MessageWindow)"
+ *
+ * N-ary children are right-associatively nested into binary GtkPaned:
+ *   h(A, B, C) => H(A, H(B, C))
+ * ====================================================================== */
+
+/* Skip whitespace in spec string */
+static void spec_skip_ws(const gchar **p)
+{
+	while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r')
+		(*p)++;
+}
+
+/* Resolve a panel name from the spec to a GeanyPanel.
+ * Well-known names: "SideBar", "Editors", "MessageWindow"
+ * Others: look up in all_panels; if not found, create a new panel. */
+static GeanyPanel *resolve_panel_name(const gchar *name)
+{
+	if (g_str_equal(name, "SideBar")) return panel_sidebar;
+	if (g_str_equal(name, "Editors")) return panel_editor;
+	if (g_str_equal(name, "MessageWindow")) return panel_msgwindow;
+
+	/* Look through existing panels */
+	for (GList *l = all_panels; l != NULL; l = l->next) {
+		GeanyPanel *p = (GeanyPanel *)l->data;
+		if (p->name && g_str_equal(p->name, name)) return p;
+	}
+
+	/* Create a new panel — set a minimum size so empty panels are always visible */
+	GtkWidget *notebook = gtk_notebook_new();
+	gtk_notebook_set_scrollable(GTK_NOTEBOOK(notebook), TRUE);
+	gtk_widget_set_size_request(notebook, 80, 80);
+	gtk_widget_show(notebook);
+	return ui_panel_new(notebook, FALSE, name);
+}
+
+/* Forward declaration for recursive parser */
+static GtkWidget *parse_layout_spec_node(const gchar **p);
+
+/* Parse a single child element: either h(...)/v(...) or a panel name */
+static GtkWidget *parse_layout_spec_child(const gchar **p)
+{
+	spec_skip_ws(p);
+	if (**p == 'h' || **p == 'v' || **p == 'H' || **p == 'V') {
+		/* Could be h(...) / v(...) OR a panel name starting with h/v */
+		const gchar *ahead = *p + 1;
+		spec_skip_ws(&ahead);
+		if (*ahead == '(') {
+			return parse_layout_spec_node(p);
+		}
+	}
+	/* Panel name: read until comma, closing paren, or end */
+	GString *name = g_string_new("");
+	while (**p && **p != ',' && **p != ')') {
+		g_string_append_c(name, **p);
+		(*p)++;
+	}
+	/* Trim trailing whitespace from name */
+	g_strchomp(name->str);
+	name->len = strlen(name->str);
+
+	if (name->len == 0) {
+		g_string_free(name, TRUE);
+		return NULL;
+	}
+
+	GeanyPanel *panel = resolve_panel_name(name->str);
+	g_string_free(name, TRUE);
+	return panel ? panel->notebook : NULL;
+}
+
+/* Parse h(...) or v(...) with N-ary children.
+ * N-ary children are right-associatively nested:
+ *   h(A, B, C, D) => H(A, H(B, H(C, D))) */
+static GtkWidget *parse_layout_spec_node(const gchar **p)
+{
+	spec_skip_ws(p);
+	if (**p != 'h' && **p != 'v' && **p != 'H' && **p != 'V')
+		return parse_layout_spec_child(p);
+
+	gboolean is_horiz = (**p == 'h' || **p == 'H');
+	(*p)++;
+	spec_skip_ws(p);
+	if (**p != '(') return NULL;
+	(*p)++; /* skip '(' */
+
+	/* Collect all children */
+	GPtrArray *children = g_ptr_array_new();
+	while (**p && **p != ')') {
+		spec_skip_ws(p);
+		if (**p == ')') break;
+		if (**p == ',') { (*p)++; continue; }
+
+		GtkWidget *child = parse_layout_spec_child(p);
+		if (child)
+			g_ptr_array_add(children, child);
+
+		spec_skip_ws(p);
+		if (**p == ',') (*p)++;
+	}
+	if (**p == ')') (*p)++;
+
+	if (children->len == 0) {
+		g_ptr_array_free(children, TRUE);
+		return NULL;
+	}
+	if (children->len == 1) {
+		GtkWidget *single = g_ptr_array_index(children, 0);
+		g_ptr_array_free(children, TRUE);
+		return single;
+	}
+
+	/* Right-associative nesting: h(A, B, C, D) => H(A, H(B, H(C, D))) */
+	GtkWidget *result = g_ptr_array_index(children, children->len - 1);
+	for (gint i = (gint)children->len - 2; i >= 0; i--) {
+		GtkWidget *paned = is_horiz ? gtk_hpaned_new() : gtk_vpaned_new();
+		gtk_paned_pack1(GTK_PANED(paned), g_ptr_array_index(children, i), TRUE, TRUE);
+		gtk_paned_pack2(GTK_PANED(paned), result, TRUE, TRUE);
+		gtk_widget_show(paned);
+		result = paned;
+	}
+
+	g_ptr_array_free(children, TRUE);
+	return result;
+}
+
+/* Validate that a spec string contains the 3 mandatory panels.
+ * Returns TRUE if valid, FALSE otherwise (sets error_msg). */
+static gboolean validate_layout_spec(const gchar *spec, gchar **error_msg)
+{
+	gboolean has_sidebar = (strstr(spec, "SideBar") != NULL);
+	gboolean has_editors = (strstr(spec, "Editors") != NULL);
+	gboolean has_msgwin = (strstr(spec, "MessageWindow") != NULL);
+
+	if (!has_sidebar || !has_editors || !has_msgwin) {
+		GString *msg = g_string_new(_("Layout must include: "));
+		if (!has_sidebar) g_string_append(msg, "SideBar ");
+		if (!has_editors) g_string_append(msg, "Editors ");
+		if (!has_msgwin) g_string_append(msg, "MessageWindow ");
+		if (error_msg) *error_msg = g_string_free(msg, FALSE);
+		else g_string_free(msg, TRUE);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/* Apply a layout specification string, rebuilding the paned tree.
+ * This is the core function for layout switching.
+ * Returns TRUE on success, FALSE on error. */
+gboolean ui_layout_apply_spec(const gchar *spec)
+{
+	if (!spec || !*spec || !geany_layout_root) return FALSE;
+
+	gchar *error_msg = NULL;
+	if (!validate_layout_spec(spec, &error_msg)) {
+		dialogs_show_msgbox(GTK_MESSAGE_ERROR, "%s", error_msg);
+		g_free(error_msg);
+		return FALSE;
+	}
+
+	/* Ref the three mandatory panel notebooks so they survive teardown */
+	if (panel_sidebar && panel_sidebar->notebook) g_object_ref(panel_sidebar->notebook);
+	if (panel_editor && panel_editor->notebook) g_object_ref(panel_editor->notebook);
+	if (panel_msgwindow && panel_msgwindow->notebook) g_object_ref(panel_msgwindow->notebook);
+
+	/* Detach mandatory panel notebooks from their current parents */
+	if (panel_sidebar && panel_sidebar->notebook && gtk_widget_get_parent(panel_sidebar->notebook))
+		gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(panel_sidebar->notebook)), panel_sidebar->notebook);
+	if (panel_editor && panel_editor->notebook && gtk_widget_get_parent(panel_editor->notebook))
+		gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(panel_editor->notebook)), panel_editor->notebook);
+	if (panel_msgwindow && panel_msgwindow->notebook && gtk_widget_get_parent(panel_msgwindow->notebook))
+		gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(panel_msgwindow->notebook)), panel_msgwindow->notebook);
+
+	/* Remove components from their panels (keeps component alive) */
+	GeanyComponent *comps[] = {comp_symbols, comp_documents, comp_status, comp_compiler, comp_messages, comp_scribble};
+	for (int i = 0; i < 6; i++) {
+		if (comps[i]->parent) ui_panel_remove_component(comps[i]->parent, comps[i]);
+	}
+
+	/* Destroy non-mandatory panels */
+	GList *l = all_panels;
+	while (l) {
+		GeanyPanel *p = (GeanyPanel *)l->data;
+		GList *next = l->next;
+		if (p != panel_sidebar && p != panel_editor && p != panel_msgwindow) {
+			ui_panel_free(p);
+		}
+		l = next;
+	}
+
+	/* Remove old layout root from its parent, destroy it */
+	g_object_ref(geany_layout_root);
+	GtkWidget *layout_parent = gtk_widget_get_parent(geany_layout_root);
+	if (layout_parent) gtk_container_remove(GTK_CONTAINER(layout_parent), geany_layout_root);
+	gtk_widget_destroy(geany_layout_root);
+	g_object_unref(geany_layout_root);
+
+	/* Parse new layout spec */
+	const gchar *ptr = spec;
+	geany_layout_root = parse_layout_spec_node(&ptr);
+
+	if (layout_parent && geany_layout_root) {
+		gtk_box_pack_start(GTK_BOX(layout_parent), geany_layout_root, TRUE, TRUE, 0);
+		gtk_box_reorder_child(GTK_BOX(layout_parent), geany_layout_root, 1);
+		gtk_widget_show_all(geany_layout_root);
+	}
+
+	/* Unref mandatory panel notebooks */
+	if (panel_sidebar && panel_sidebar->notebook) g_object_unref(panel_sidebar->notebook);
+	if (panel_editor && panel_editor->notebook) g_object_unref(panel_editor->notebook);
+	if (panel_msgwindow && panel_msgwindow->notebook) g_object_unref(panel_msgwindow->notebook);
+
+	/* Restore components to their default panels */
+	if (comp_symbols) ui_panel_add_component(panel_sidebar, comp_symbols);
+	if (comp_documents) ui_panel_add_component(panel_sidebar, comp_documents);
+	if (comp_status) ui_panel_add_component(panel_msgwindow, comp_status);
+	if (comp_compiler) ui_panel_add_component(panel_msgwindow, comp_compiler);
+	if (comp_messages) ui_panel_add_component(panel_msgwindow, comp_messages);
+	if (comp_scribble) ui_panel_add_component(panel_msgwindow, comp_scribble);
+
+	return TRUE;
+}
+
+void ui_layout_save(GKeyFile *config) {
+	if (!geany_layout_root) return;
+	GString *str = g_string_new("");
+	serialize_layout_node(str, geany_layout_root);
+	g_key_file_set_string(config, PACKAGE, "ui_layout_tree", str->str);
+	g_string_free(str, TRUE);
+
+	if (comp_symbols->parent && comp_symbols->parent->name) g_key_file_set_string(config, PACKAGE, "comp_symbols_panel", comp_symbols->parent->name);
+	if (comp_documents->parent && comp_documents->parent->name) g_key_file_set_string(config, PACKAGE, "comp_documents_panel", comp_documents->parent->name);
+	if (comp_status->parent && comp_status->parent->name) g_key_file_set_string(config, PACKAGE, "comp_status_panel", comp_status->parent->name);
+	if (comp_compiler->parent && comp_compiler->parent->name) g_key_file_set_string(config, PACKAGE, "comp_compiler_panel", comp_compiler->parent->name);
+	if (comp_messages->parent && comp_messages->parent->name) g_key_file_set_string(config, PACKAGE, "comp_messages_panel", comp_messages->parent->name);
+	if (comp_scribble->parent && comp_scribble->parent->name) g_key_file_set_string(config, PACKAGE, "comp_scribble_panel", comp_scribble->parent->name);
+}
+
+void ui_layout_restore(GKeyFile *config) {
+	gchar *tree = g_key_file_get_string(config, PACKAGE, "ui_layout_tree", NULL);
+	if (!tree || !*tree || !geany_layout_root) { g_free(tree); return; }
+	
+	if (panel_sidebar && panel_sidebar->notebook) g_object_ref(panel_sidebar->notebook);
+	if (panel_editor && panel_editor->notebook) g_object_ref(panel_editor->notebook);
+	if (panel_msgwindow && panel_msgwindow->notebook) g_object_ref(panel_msgwindow->notebook);
+	
+	if (panel_sidebar && panel_sidebar->notebook && gtk_widget_get_parent(panel_sidebar->notebook))
+		gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(panel_sidebar->notebook)), panel_sidebar->notebook);
+	if (panel_editor && panel_editor->notebook && gtk_widget_get_parent(panel_editor->notebook))
+		gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(panel_editor->notebook)), panel_editor->notebook);
+	if (panel_msgwindow && panel_msgwindow->notebook && gtk_widget_get_parent(panel_msgwindow->notebook))
+		gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(panel_msgwindow->notebook)), panel_msgwindow->notebook);
+
+	/* Ref geany_layout_root before removing it from its parent so the widget
+	 * survives the gtk_container_remove (which would otherwise drop the last
+	 * reference and immediately destroy it). */
+	g_object_ref(geany_layout_root);
+	GtkWidget *parent = gtk_widget_get_parent(geany_layout_root);
+	if (parent) gtk_container_remove(GTK_CONTAINER(parent), geany_layout_root);
+
+	GeanyComponent *comps[] = {comp_symbols, comp_documents, comp_status, comp_compiler, comp_messages, comp_scribble};
+	for(int i=0; i<6; i++) {
+		if (comps[i]->parent) ui_panel_remove_component(comps[i]->parent, comps[i]);
+	}
+
+	GList *l = all_panels;
+	while(l) {
+		GeanyPanel *p = (GeanyPanel*)l->data;
+		GList *next = l->next;
+		if (p != panel_sidebar && p != panel_editor && p != panel_msgwindow) {
+			ui_panel_free(p);
+		}
+		l = next;
+	}
+
+	gtk_widget_destroy(geany_layout_root);
+	g_object_unref(geany_layout_root);
+	
+	const gchar *ptr = tree;
+	geany_layout_root = deserialize_layout_node(&ptr);
+	if (parent && geany_layout_root) {
+		gtk_box_pack_start(GTK_BOX(parent), geany_layout_root, TRUE, TRUE, 0);
+		gtk_box_reorder_child(GTK_BOX(parent), geany_layout_root, 1);
+		gtk_widget_show_all(geany_layout_root);
+	}
+	
+	if (panel_sidebar && panel_sidebar->notebook) g_object_unref(panel_sidebar->notebook);
+	if (panel_editor && panel_editor->notebook) g_object_unref(panel_editor->notebook);
+	if (panel_msgwindow && panel_msgwindow->notebook) g_object_unref(panel_msgwindow->notebook);
+
+	struct { GeanyComponent *comp; const gchar* key; } cmap[] = {
+		{comp_symbols, "comp_symbols_panel"},
+		{comp_documents, "comp_documents_panel"},
+		{comp_status, "comp_status_panel"},
+		{comp_compiler, "comp_compiler_panel"},
+		{comp_messages, "comp_messages_panel"},
+		{comp_scribble, "comp_scribble_panel"},
+	};
+	for(int i=0; i<6; i++) {
+		gchar *pname = g_key_file_get_string(config, PACKAGE, cmap[i].key, NULL);
+		if (pname) {
+			GeanyPanel *target = panel_sidebar;
+			for (GList *pl = all_panels; pl != NULL; pl = pl->next) {
+				GeanyPanel *p = (GeanyPanel *)pl->data;
+				if (p && p->name && g_str_equal(p->name, pname)) { target = p; break; }
+			}
+			ui_panel_add_component(target, cmap[i].comp);
+			g_free(pname);
+		} else {
+			if (cmap[i].comp == comp_symbols || cmap[i].comp == comp_documents) ui_panel_add_component(panel_sidebar, cmap[i].comp);
+			else ui_panel_add_component(panel_msgwindow, cmap[i].comp);
+		}
+	}
+	g_free(tree);
+}
+
+void ui_layout_save_user_layouts(GKeyFile *config)
+{
+	/* Save active layout name */
+	if (active_layout_name)
+		g_key_file_set_string(config, PACKAGE, "active_layout", active_layout_name);
+
+	/* For named layouts, the spec is stored with the layout definition itself.
+	 * Only need to persist the spec for "unsaved" layouts so we can reconstruct it. */
+	if (active_layout_name && g_str_equal(active_layout_name, "unsaved") && active_layout_spec)
+		g_key_file_set_string(config, PACKAGE, "active_layout_spec", active_layout_spec);
+	else
+		g_key_file_remove_key(config, PACKAGE, "active_layout_spec", NULL);
+
+	/* Save user layout names as semicolon-separated list */
+	GString *names = g_string_new("");
+	for (GList *l = user_layouts; l; l = l->next) {
+		GeanyLayout *ul = (GeanyLayout *)l->data;
+		if (names->len > 0) g_string_append_c(names, ';');
+		g_string_append(names, ul->name);
+	}
+	g_key_file_set_string(config, PACKAGE, "layout_names", names->str);
+	g_string_free(names, TRUE);
+
+	/* Save each user layout spec */
+	for (GList *l = user_layouts; l; l = l->next) {
+		GeanyLayout *ul = (GeanyLayout *)l->data;
+		gchar *key = g_strdup_printf("layout_spec_%s", ul->name);
+		if (ul->spec) g_key_file_set_string(config, PACKAGE, key, ul->spec);
+		g_free(key);
+	}
+
+	/* Save paned positions for every layout we know about.
+	 * First, snapshot the current layout's positions so they are up-to-date.
+	 * Never persist "unsaved" positions if the active layout is no longer "unsaved"
+	 * (the abandoned unsaved layout is gone; its positions are irrelevant). */
+	layout_positions_save_current();
+	gboolean active_is_unsaved = (active_layout_name &&
+	                              g_str_equal(active_layout_name, "unsaved"));
+	if (layout_positions_ht) {
+		GHashTableIter iter;
+		gpointer key, value;
+		g_hash_table_iter_init(&iter, layout_positions_ht);
+		while (g_hash_table_iter_next(&iter, &key, &value)) {
+			if (!*(gchar*)value) continue;  /* skip empty strings */
+			/* Skip "unsaved" positions unless the current layout IS unsaved */
+			if (g_str_equal((gchar*)key, "unsaved") && !active_is_unsaved) continue;
+			gchar *cfg_key = g_strdup_printf("layout_positions_%s", (gchar*)key);
+			g_key_file_set_string(config, PACKAGE, cfg_key, (gchar*)value);
+			g_free(cfg_key);
+		}
+	}
+	/* If we're not on an unsaved layout, remove any stale unsaved positions from config */
+	if (!active_is_unsaved)
+		g_key_file_remove_key(config, PACKAGE, "layout_positions_unsaved", NULL);
+}
+
+/* Helper: load positions for one layout name from config into the HT */
+static void load_positions_for_layout(GKeyFile *config, const gchar *layout_name)
+{
+	gchar *key = g_strdup_printf("layout_positions_%s", layout_name);
+	gchar *pos_str = g_key_file_get_string(config, PACKAGE, key, NULL);
+	g_free(key);
+	if (pos_str && *pos_str)
+		g_hash_table_replace(layout_positions_ht, g_strdup(layout_name), pos_str);
+	else
+		g_free(pos_str);
+}
+
+void ui_layout_load_user_layouts(GKeyFile *config)
+{
+	/* Initialize the positions hash table */
+	if (!layout_positions_ht)
+		layout_positions_ht = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+
+	/* Load active layout name */
+	gchar *name = g_key_file_get_string(config, PACKAGE, "active_layout", NULL);
+	if (name && *name) {
+		g_free(active_layout_name);
+		active_layout_name = name;
+	} else {
+		g_free(name);
+	}
+
+	/* Load active layout spec (only meaningful for "unsaved" layouts) */
+	gchar *spec = g_key_file_get_string(config, PACKAGE, "active_layout_spec", NULL);
+	if (spec && *spec) {
+		g_free(active_layout_spec);
+		active_layout_spec = spec;
+	} else {
+		g_free(spec);
+	}
+
+	/* Load user layout names and their specs */
+	gchar *names_str = g_key_file_get_string(config, PACKAGE, "layout_names", NULL);
+	if (names_str && *names_str) {
+		gchar **names = g_strsplit(names_str, ";", -1);
+		for (int i = 0; names[i]; i++) {
+			if (!*names[i]) continue;
+			gchar *key = g_strdup_printf("layout_spec_%s", names[i]);
+			gchar *layout_spec = g_key_file_get_string(config, PACKAGE, key, NULL);
+			g_free(key);
+
+			if (layout_spec && *layout_spec) {
+				GeanyLayout *ul = g_new0(GeanyLayout, 1);
+				ul->name = g_strdup(names[i]);
+				ul->spec = layout_spec;
+				ul->is_predefined = FALSE;
+				user_layouts = g_list_append(user_layouts, ul);
+			} else {
+				g_free(layout_spec);
+			}
+		}
+		g_strfreev(names);
+	}
+	g_free(names_str);
+
+	/* Load saved paned positions for all known layouts */
+	for (int i = 0; i < N_PREDEFINED_LAYOUTS; i++)
+		load_positions_for_layout(config, predefined_layouts[i].name);
+	for (GList *l = user_layouts; l; l = l->next)
+		load_positions_for_layout(config, ((GeanyLayout *)l->data)->name);
+	load_positions_for_layout(config, "unsaved");
+}
+

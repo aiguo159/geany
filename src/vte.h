@@ -35,6 +35,7 @@ typedef struct
 	gboolean have_vte;			/* use this field to check if the current instance has VTE */
 	gchar	*lib_vte;
 	gchar	*dir;
+	gint	 terminal_count;	/* number of terminal tabs to restore on next startup */
 } VteInfo;
 
 extern VteInfo vte_info;
@@ -80,6 +81,12 @@ void vte_append_preferences_tab(void);
 void vte_send_selection_to_vte(void);
 
 void vte_select_all(void);
+
+void vte_add_terminal(void);
+
+gboolean vte_is_terminal_widget(GtkWidget *w);
+
+guint vte_get_terminal_count(void);
 
 G_END_DECLS
 
