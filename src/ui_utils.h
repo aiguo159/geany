@@ -145,7 +145,7 @@ gboolean ui_layout_restore_positions(const gchar *name);
 
 extern GList *all_panels;
 extern GeanyPanel *panel_sidebar;
-extern GeanyPanel *panel_editor;
+extern GeanyPanel *panel_editors;
 extern GeanyPanel *panel_msgwindow;
 
 extern GeanyComponent *comp_symbols;
