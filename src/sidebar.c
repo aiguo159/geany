@@ -183,7 +183,26 @@ void sidebar_update_tag_list(GeanyDocument *doc, gboolean update)
 	if (update && doc != NULL)
 		doc->priv->tag_tree_dirty = TRUE;
 
-	if (gtk_notebook_get_current_page(GTK_NOTEBOOK(main_widgets.sidebar_notebook)) != TREEVIEW_SYMBOL)
+	/* Skip the update if the Symbols widget is not currently the visible tab.
+	 * Check the panel it actually lives in (it may have been moved from the sidebar). */
+	gboolean symbols_visible = FALSE;
+	if (comp_symbols && comp_symbols->parent && comp_symbols->parent->notebook)
+	{
+		GtkNotebook *nb = GTK_NOTEBOOK(comp_symbols->parent->notebook);
+		gint cur = gtk_notebook_get_current_page(nb);
+		if (cur >= 0)
+		{
+			GtkWidget *cur_page = gtk_notebook_get_nth_page(nb, cur);
+			symbols_visible = (cur_page == comp_symbols->widget);
+		}
+	}
+	else
+	{
+		/* Fallback: original hardcoded check for the primary sidebar */
+		symbols_visible = (gtk_notebook_get_current_page(
+			GTK_NOTEBOOK(main_widgets.sidebar_notebook)) == TREEVIEW_SYMBOL);
+	}
+	if (!symbols_visible)
 		return; /* don't bother updating symbol tree if we don't see it */
 
 	/* changes the tree view to the given one, trying not to do useless changes */

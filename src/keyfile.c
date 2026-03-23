@@ -54,6 +54,7 @@
 #include "symbols.h"
 #include "templates.h"
 #include "toolbar.h"
+#include "notebook.h"
 #include "ui_utils.h"
 #include "utils.h"
 #include "vte.h"
@@ -451,7 +452,12 @@ static gchar *get_session_file_string(GeanyDocument *doc)
 	locale_filename = utils_get_locale_from_utf8(doc->file_name);
 	escaped_filename = g_uri_escape_string(locale_filename, NULL, TRUE);
 
-	fname = g_strdup_printf("%d;%s;%d;E%s;%d;%d;%d;%s;%d;%d",
+	/* Find which panel this document lives in (field [10]) */
+	GtkNotebook *doc_nb = notebook_find_for_doc(doc);
+	GeanyPanel *doc_panel = doc_nb ? ui_panel_find_by_notebook(doc_nb) : NULL;
+	const gchar *panel_name = (doc_panel && doc_panel->name) ? doc_panel->name : "";
+
+	fname = g_strdup_printf("%d;%s;%d;E%s;%d;%d;%d;%s;%d;%d;%s",
 		sci_get_current_position(doc->editor->sci),
 		ft->name,
 		doc->readonly,
@@ -461,7 +467,8 @@ static gchar *get_session_file_string(GeanyDocument *doc)
 		doc->editor->line_wrapping,
 		escaped_filename,
 		doc->editor->line_breaking,
-		doc->editor->indent_width);
+		doc->editor->indent_width,
+		panel_name);
 	g_free(escaped_filename);
 	g_free(locale_filename);
 	return fname;
@@ -484,23 +491,21 @@ static void remove_session_files(GKeyFile *config)
 
 void configuration_save_session_files(GKeyFile *config)
 {
-	gint npage;
 	gchar entry[16];
-	guint i = 0, j = 0, max;
+	guint i = 0, j = 0;
 
-	npage = gtk_notebook_get_current_page(GTK_NOTEBOOK(main_widgets.notebook));
+	gint npage = gtk_notebook_get_current_page(GTK_NOTEBOOK(main_widgets.notebook));
 	g_key_file_set_integer(config, "files", "current_page", npage);
 
-	// clear existing entries first as they might not all be overwritten
+	/* clear existing entries first as they might not all be overwritten */
 	remove_session_files(config);
 
-	/* store the filenames in the notebook tab order to reopen them the next time */
-	max = gtk_notebook_get_n_pages(GTK_NOTEBOOK(main_widgets.notebook));
-	for (i = 0; i < max; i++)
+	/* store all open documents (across all editor panels) */
+	foreach_document(i)
 	{
-		GeanyDocument *doc = document_get_from_page(i);
+		GeanyDocument *doc = documents[i];
 
-		if (doc != NULL && doc->real_path != NULL)
+		if (doc->real_path != NULL)
 		{
 			gchar *fname;
 
@@ -1385,6 +1390,11 @@ static gboolean open_session_file(gchar **tmp, guint len)
 			editor_set_line_wrapping(doc->editor, line_wrapping);
 			doc->editor->line_breaking = line_breaking;
 			doc->editor->auto_indent = auto_indent;
+
+			/* Restore panel assignment if saved (field [10]) */
+			if (len > 10 && tmp[10][0] != '\0')
+				notebook_move_doc_to_panel(doc, tmp[10]);
+
 			ret = TRUE;
 		}
 	}

@@ -127,6 +127,8 @@ void ui_panel_remove_component(GeanyPanel *panel, GeanyComponent *comp);
 void ui_component_move_to_panel(GeanyComponent *comp, GeanyPanel *new_panel);
 GeanyPanel *ui_panel_split(GeanyPanel *panel, gboolean horizontal, gboolean insert_after);
 void ui_panel_check_empty(GeanyPanel *panel);
+GeanyPanel *ui_panel_find_by_notebook(GtkNotebook *nb);
+void ui_layout_mark_unsaved(void);
 
 void ui_layout_save(GKeyFile *config);
 void ui_layout_restore(GKeyFile *config);

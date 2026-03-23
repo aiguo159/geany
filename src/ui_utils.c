@@ -29,6 +29,7 @@
 #include "ui_utils.h"
 
 #include "app.h"
+#include "notebook.h"
 #include "callbacks.h"
 #include "dialogs.h"
 #include "documentprivate.h"
@@ -3827,6 +3828,11 @@ static void on_panel_page_added(GtkNotebook *notebook, GtkWidget *child,
 	GeanyPanel *panel = (GeanyPanel *)user_data;
 	if (!panel) return;
 
+	/* Editor document vboxes have "geany_document" data set on them.
+	 * They manage their own tab labels — never auto-wrap them. */
+	if (g_object_get_data(G_OBJECT(child), "geany_document"))
+		return;
+
 	/* Check if this page widget is already owned by a registered component */
 	GList *l;
 	for (l = panel->components; l != NULL; l = l->next) {
@@ -3904,8 +3910,11 @@ GeanyPanel *ui_panel_new(GtkWidget *notebook, gboolean is_editor_panel, const gc
 	/* Ensure tabs are always visible on panel notebooks */
 	gtk_notebook_set_show_tabs(GTK_NOTEBOOK(notebook), TRUE);
 
-	/* Auto-register any late-added pages (plugins, VTE, etc.) */
-	if (!is_editor_panel) {
+	if (is_editor_panel) {
+		/* Register with notebook.c so it tracks this as an editor notebook */
+		notebook_register_editor_notebook(GTK_NOTEBOOK(notebook));
+	} else {
+		/* Auto-register any late-added pages (plugins, VTE, etc.) */
 		g_signal_connect(notebook, "page-added",
 		                 G_CALLBACK(on_panel_page_added), panel);
 	}
@@ -3916,6 +3925,8 @@ GeanyPanel *ui_panel_new(GtkWidget *notebook, gboolean is_editor_panel, const gc
 void ui_panel_free(GeanyPanel *panel)
 {
 	if (!panel) return;
+	if (panel->is_editor_panel)
+		notebook_unregister_editor_notebook(GTK_NOTEBOOK(panel->notebook));
 	all_panels = g_list_remove(all_panels, panel);
 	g_free(panel->name);
 	g_list_free(panel->components);
@@ -4001,7 +4012,8 @@ GeanyPanel *ui_panel_split(GeanyPanel *panel, gboolean horizontal, gboolean inse
 
 	static int split_counter = 1;
 	gchar *new_name = g_strdup_printf("%s-%d", panel->name, split_counter++);
-	GeanyPanel *new_panel = ui_panel_new(new_notebook, FALSE, new_name);
+	/* Propagate is_editor_panel so editor splits remain editor panels */
+	GeanyPanel *new_panel = ui_panel_new(new_notebook, panel->is_editor_panel, new_name);
 	g_free(new_name);
 
 	/* Pack the old and new notebooks into the new paned */
@@ -4027,46 +4039,40 @@ void ui_panel_check_empty(GeanyPanel *panel)
 	/* Never destroy the primary predefined panels */
 	if (!panel || panel == panel_sidebar || panel == panel_editors || panel == panel_msgwindow) return;
 
-	if (panel->components == NULL)
+	/* Rescue any editor tabs that may be hosted here, to prevent sci widget destruction. */
+	if (panel->notebook && panel_editors &&
+	    panel->notebook != panel_editors->notebook &&
+	    notebook_has_editor_tabs(GTK_NOTEBOOK(panel->notebook)))
 	{
-		GtkWidget *paned = gtk_widget_get_parent(panel->notebook);
-		if (paned && GTK_IS_PANED(paned))
-		{
-			/* Find the sibling widget that we need to promote */
-			GtkWidget *child1 = gtk_paned_get_child1(GTK_PANED(paned));
-			GtkWidget *child2 = gtk_paned_get_child2(GTK_PANED(paned));
-			GtkWidget *sibling = (child1 == panel->notebook) ? child2 : child1;
-
-			if (sibling)
-			{
-				GtkWidget *grandparent = gtk_widget_get_parent(paned);
-				if (grandparent)
-				{
-					g_object_ref(sibling);
-					gtk_container_remove(GTK_CONTAINER(paned), sibling);
-
-					/* Destroy the paned (and the empty notebook with it) */
-					gtk_widget_destroy(paned);
-
-					/* Promote the sibling to the grandparent */
-					if (GTK_IS_PANED(grandparent))
-					{
-						if (gtk_paned_get_child1(GTK_PANED(grandparent)) == NULL) /* It was in child1 */
-							gtk_paned_pack1(GTK_PANED(grandparent), sibling, TRUE, TRUE);
-						else
-							gtk_paned_pack2(GTK_PANED(grandparent), sibling, TRUE, TRUE);
-					}
-					else if (GTK_IS_BOX(grandparent))
-					{
-						gtk_box_pack_start(GTK_BOX(grandparent), sibling, TRUE, TRUE, 0);
-					}
-					g_object_unref(sibling);
-				}
-			}
-		}
-		ui_panel_free(panel);
+		while (gtk_notebook_get_n_pages(GTK_NOTEBOOK(panel->notebook)) > 0)
+			notebook_move_editor_tab(GTK_NOTEBOOK(panel->notebook), 0,
+			                        GTK_NOTEBOOK(panel_editors->notebook), -1);
 	}
+
+	/* Panels persist even when empty — the user can close them explicitly
+	 * via the right-click context menu. */
 }
+
+
+GeanyPanel *ui_panel_find_by_notebook(GtkNotebook *nb)
+{
+	for (GList *l = all_panels; l; l = l->next)
+	{
+		GeanyPanel *p = (GeanyPanel *)l->data;
+		if (p->notebook == GTK_WIDGET(nb))
+			return p;
+	}
+	return NULL;
+}
+
+
+/* Mark the active layout as "unsaved" and update the layout menu.
+ * Call this after any split or panel rearrangement. */
+void ui_layout_mark_unsaved(void)
+{
+	after_split_update_layout();
+}
+
 
 static void serialize_layout_node(GString *str, GtkWidget *widget) {
 	if (!widget) {
@@ -4139,7 +4145,10 @@ static GtkWidget *deserialize_layout_node(const gchar **ptr) {
 			GtkWidget *notebook = gtk_notebook_new();
 			gtk_notebook_set_scrollable(GTK_NOTEBOOK(notebook), TRUE);
 			gtk_widget_show(notebook);
-			panel = ui_panel_new(notebook, FALSE, name->str);
+			/* Panels whose names start with the primary editor panel name are editor panels */
+			gboolean is_ep = panel_editors && panel_editors->name &&
+			                 g_str_has_prefix(name->str, panel_editors->name);
+			panel = ui_panel_new(notebook, is_ep, name->str);
 		}
 		g_string_free(name, TRUE);
 		if (panel) return panel->notebook;
@@ -4477,7 +4486,10 @@ static GeanyPanel *resolve_panel_name(const gchar *name)
 	gtk_notebook_set_scrollable(GTK_NOTEBOOK(notebook), TRUE);
 	gtk_widget_set_size_request(notebook, 80, 80);
 	gtk_widget_show(notebook);
-	return ui_panel_new(notebook, FALSE, name);
+	/* Panels whose names start with the primary editor panel name are editor panels */
+	gboolean is_ep = panel_editors && panel_editors->name &&
+	                 g_str_has_prefix(name, panel_editors->name);
+	return ui_panel_new(notebook, is_ep, name);
 }
 
 /* Forward declaration for recursive parser */

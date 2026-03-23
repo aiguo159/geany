@@ -648,6 +648,27 @@ static void on_tv_notebook_switch_page_after(GtkNotebook *notebook, gpointer pag
 }
 
 
+void callbacks_connect_editor_notebook(GtkNotebook *nb)
+{
+	if (!nb || nb == GTK_NOTEBOOK(main_widgets.notebook)) return;
+	g_signal_connect_after(nb, "switch-page",
+		G_CALLBACK(on_notebook1_switch_page_after), NULL);
+}
+
+
+void callbacks_disconnect_editor_notebook(GtkNotebook *nb)
+{
+	if (!nb || nb == GTK_NOTEBOOK(main_widgets.notebook)) return;
+	g_signal_handlers_disconnect_by_func(nb, on_notebook1_switch_page_after, NULL);
+}
+
+
+void callbacks_handle_switch_page(GeanyDocument *doc)
+{
+	handle_switch_page(doc);
+}
+
+
 static void convert_eol(gint mode)
 {
 	GeanyDocument *doc = document_get_current();

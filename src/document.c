@@ -244,6 +244,8 @@ GeanyDocument *document_find_by_id(guint id)
 }
 
 
+static gboolean remove_page_for_doc(GeanyDocument *doc);  /* forward declaration */
+
 /* gets the widget the main_widgets.notebook consider is its child for this document */
 static GtkWidget *document_get_notebook_child(GeanyDocument *doc)
 {
@@ -326,12 +328,15 @@ GeanyDocument *document_get_from_page(guint page_num)
 GEANY_API_SYMBOL
 GeanyDocument *document_get_current(void)
 {
-	gint cur_page = gtk_notebook_get_current_page(GTK_NOTEBOOK(main_widgets.notebook));
+	/* Query the focused editor notebook to support multi-panel editor splits */
+	GtkNotebook *nb = notebook_get_focused_editor();
+	gint cur_page = gtk_notebook_get_current_page(nb);
 
 	if (cur_page == -1)
 		return NULL;
-	else
-		return document_get_from_page((guint) cur_page);
+
+	GtkWidget *page_widget = gtk_notebook_get_nth_page(nb, cur_page);
+	return page_widget ? document_get_from_notebook_child(page_widget) : NULL;
 }
 
 
@@ -571,7 +576,7 @@ static GeanyDocument *document_create(const gchar *utf8_filename)
 {
 	GeanyDocument *doc;
 	gint new_idx;
-	gint cur_pages = gtk_notebook_get_n_pages(GTK_NOTEBOOK(main_widgets.notebook));
+	gint cur_pages = notebook_get_total_editor_pages();
 
 	if (cur_pages == 1)
 	{
@@ -580,7 +585,7 @@ static GeanyDocument *document_create(const gchar *utf8_filename)
 		if (doc != NULL && doc->file_name == NULL && ! doc->changed)
 			/* prevent immediately opening another new doc with
 			 * new_document_after_close pref */
-			remove_page(0);
+			remove_page_for_doc(doc);
 	}
 
 	new_idx = document_get_new_idx();
@@ -635,19 +640,22 @@ gboolean document_close(GeanyDocument *doc)
 {
 	g_return_val_if_fail(doc, FALSE);
 
-	return document_remove_page(document_get_notebook_page(doc));
+	gboolean done = remove_page_for_doc(doc);
+
+	if (done && ui_prefs.new_document_after_close)
+		document_new_file_if_non_open();
+
+	return done;
 }
 
 
-/* Call document_remove_page() instead, this is only needed for document_create()
- * to prevent re-opening a new document when the last document is closed (if enabled). */
-static gboolean remove_page(guint page_num)
+/* Internal: close a document by pointer, finding its notebook automatically.
+ * This is the shared implementation for document_close() and document_remove_page(). */
+static gboolean remove_page_for_doc(GeanyDocument *doc)
 {
-	GeanyDocument *doc = document_get_from_page(page_num);
-
 	g_return_val_if_fail(doc != NULL, FALSE);
 
-	/* if we're closing all, document_account_for_unsaved() has been called already, no need to ask again. */
+	/* if we're closing all, document_account_for_unsaved() has been called already */
 	if (! main_status.closing_all && doc->changed && ! dialogs_show_unsaved_file(doc))
 		return FALSE;
 
@@ -663,16 +671,25 @@ static gboolean remove_page(guint page_num)
 	doc->is_valid = FALSE;
 	doc->id = 0;
 
+	/* Find the notebook containing this document */
+	GtkNotebook *nb = notebook_find_for_doc(doc);
+	GtkWidget *child = document_get_notebook_child(doc);
+	gint page_num = (nb && child) ? gtk_notebook_page_num(nb, child) : -1;
+
 	if (main_status.quitting)
 	{
 		/* we need to destroy the ScintillaWidget so our handlers on it are
 		 * disconnected before we free any data they may use (like the editor).
 		 * when not quitting, this is handled by removing the notebook page. */
-		gtk_notebook_remove_page(GTK_NOTEBOOK(main_widgets.notebook), page_num);
+		if (nb && page_num >= 0)
+			gtk_notebook_remove_page(nb, page_num);
 	}
-	else
+	else if (page_num >= 0)
 	{
-		notebook_remove_page(page_num);
+		if (nb == GTK_NOTEBOOK(main_widgets.notebook))
+			notebook_remove_page(page_num);
+		else
+			notebook_remove_page_in(nb, page_num);
 		sidebar_remove_document(doc);
 		navqueue_remove_file(doc->file_name);
 		msgwin_status_add(_("File %s closed."), DOC_FILENAME(doc));
@@ -703,7 +720,7 @@ static gboolean remove_page(guint page_num)
 	/* reset document settings to defaults for re-use */
 	memset(doc, 0, sizeof(GeanyDocument));
 
-	if (gtk_notebook_get_n_pages(GTK_NOTEBOOK(main_widgets.notebook)) == 0)
+	if (notebook_get_total_editor_pages() == 0)
 	{
 		sidebar_update_tag_list(NULL, FALSE);
 		ui_set_window_title(NULL);
@@ -713,6 +730,17 @@ static gboolean remove_page(guint page_num)
 		build_menu_update(NULL);
 	}
 	return TRUE;
+}
+
+
+/* Call document_remove_page() instead, this is only needed for document_create()
+ * to prevent re-opening a new document when the last document is closed (if enabled). */
+static gboolean remove_page(guint page_num)
+{
+	GeanyDocument *doc = document_get_from_page(page_num);
+
+	g_return_val_if_fail(doc != NULL, FALSE);
+	return remove_page_for_doc(doc);
 }
 
 
@@ -748,7 +776,7 @@ static void store_saved_encoding(GeanyDocument *doc)
 /* Opens a new empty document only if there are no other documents open */
 GeanyDocument *document_new_file_if_non_open(void)
 {
-	if (gtk_notebook_get_n_pages(GTK_NOTEBOOK(main_widgets.notebook)) == 0)
+	if (notebook_get_total_editor_pages() == 0)
 		return document_new_file(NULL, NULL, NULL);
 
 	return NULL;
@@ -1220,8 +1248,20 @@ void document_show_tab(GeanyDocument *doc)
 	if (!doc)
 		return;
 
-	gtk_notebook_set_current_page(GTK_NOTEBOOK(main_widgets.notebook),
-		document_get_notebook_page(doc));
+	/* Find the notebook that actually contains this document */
+	GtkNotebook *nb = notebook_find_for_doc(doc);
+	if (nb)
+	{
+		GtkWidget *child = document_get_notebook_child(doc);
+		if (child)
+			gtk_notebook_set_current_page(nb, gtk_notebook_page_num(nb, child));
+	}
+	else
+	{
+		/* Fallback: primary notebook (for docs not yet in any editor notebook) */
+		gtk_notebook_set_current_page(GTK_NOTEBOOK(main_widgets.notebook),
+			document_get_notebook_page(doc));
+	}
 
 	/* finally, let the editor widget grab the focus so you can start coding
 	 * right away */
@@ -1444,7 +1484,7 @@ GeanyDocument *document_open_file_full(GeanyDocument *doc, const gchar *filename
 			 * of the newly opened file, %s indicates whether the file is opened read-only
 			 * (it is replaced with the string ", read-only"). */
 			msgwin_status_add(_("File %s opened (%d%s)."),
-				display_filename, gtk_notebook_get_n_pages(GTK_NOTEBOOK(main_widgets.notebook)),
+				display_filename, notebook_get_total_editor_pages(),
 				(readonly) ? _(", read-only") : "");
 		}
 
@@ -3331,13 +3371,12 @@ GeanyDocument *document_clone(GeanyDocument *old_doc)
 /* @return TRUE if all files were saved or had their changes discarded. */
 gboolean document_account_for_unsaved(void)
 {
-	guint p, page_count;
+	guint i;
 
-	page_count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(main_widgets.notebook));
-	/* iterate over documents in tabs order */
-	for (p = 0; p < page_count; p++)
+	/* iterate over all valid documents (across all editor notebooks) */
+	foreach_document(i)
 	{
-		GeanyDocument *doc = document_get_from_page(p);
+		GeanyDocument *doc = documents[i];
 
 		if (DOC_VALID(doc) && doc->changed)
 		{

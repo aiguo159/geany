@@ -21,6 +21,7 @@
 #ifndef GEANY_CALLBACKS_H
 #define GEANY_CALLBACKS_H 1
 
+#include "document.h"
 #include "gtkcompat.h"
 
 G_BEGIN_DECLS
@@ -193,6 +194,15 @@ void on_send_selection_to_vte1_activate(GtkMenuItem *menuitem, gpointer user_dat
 void on_plugin_preferences1_activate(GtkMenuItem *menuitem, gpointer user_data);
 
 void on_vpaned1_position_notify(GObject *object, GParamSpec *pspec, gpointer data);
+
+/* Connect/disconnect the switch-page-after signal for secondary editor notebooks.
+ * The primary notebook is connected via Glade; these are for additional notebooks. */
+void callbacks_connect_editor_notebook(GtkNotebook *nb);
+void callbacks_disconnect_editor_notebook(GtkNotebook *nb);
+
+/* Trigger the full "document activated" UI update (symbols, statusbar, title, etc.).
+ * Call this when the active document changes outside of a notebook tab switch. */
+void callbacks_handle_switch_page(GeanyDocument *doc);
 
 G_END_DECLS
 

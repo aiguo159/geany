@@ -63,6 +63,10 @@ static gboolean switch_in_progress = FALSE;
 static GtkWidget *switch_dialog = NULL;
 static GtkWidget *switch_dialog_label = NULL;
 
+/* Multi-panel editor notebook support */
+static GList *editor_notebooks = NULL;       /* all editor notebooks; primary (main_widgets.notebook) is always first */
+static GtkNotebook *focused_editor_nb = NULL; /* last notebook that had a page switch */
+
 
 static void
 notebook_page_reordered_cb(GtkNotebook *notebook, GtkWidget *child, guint page_num,
@@ -77,6 +81,164 @@ static void
 notebook_tab_close_clicked_cb(GtkButton *button, gpointer user_data);
 
 static void setup_tab_dnd(void);
+
+
+/* Walk up from doc's sci to find the direct notebook child widget (the vbox).
+ * Returns NULL if the sci is not inside any notebook. */
+static GtkWidget *editor_find_notebook_child(GeanyDocument *doc)
+{
+	GtkWidget *child = GTK_WIDGET(doc->editor->sci);
+	GtkWidget *parent = gtk_widget_get_parent(child);
+	while (parent && !GTK_IS_NOTEBOOK(parent))
+	{
+		child = parent;
+		parent = gtk_widget_get_parent(child);
+	}
+	return GTK_IS_NOTEBOOK(parent) ? child : NULL;
+}
+
+
+gint notebook_get_total_editor_pages(void)
+{
+	gint total = 0;
+	for (GList *l = editor_notebooks; l; l = l->next)
+		total += gtk_notebook_get_n_pages(GTK_NOTEBOOK(l->data));
+	return total;
+}
+
+
+GtkNotebook *notebook_get_focused_editor(void)
+{
+	if (focused_editor_nb)
+		return focused_editor_nb;
+	return GTK_NOTEBOOK(main_widgets.notebook);
+}
+
+
+GtkNotebook *notebook_find_for_doc(GeanyDocument *doc)
+{
+	if (!doc || !doc->editor || !doc->editor->sci)
+		return NULL;
+	GtkWidget *child = editor_find_notebook_child(doc);
+	if (!child) return NULL;
+	GtkWidget *parent = gtk_widget_get_parent(child);
+	if (!parent || !GTK_IS_NOTEBOOK(parent)) return NULL;
+	return GTK_NOTEBOOK(parent);
+}
+
+
+/* Fires when any descendant of an editor notebook gets keyboard focus.
+ * Used to track which editor panel is active when clicking in the text area
+ * (no switch-page fires in that case, especially with single-tab notebooks). */
+static void on_editor_notebook_set_focus_child(GtkContainer *container,
+                                               GtkWidget *child,
+                                               gpointer user_data)
+{
+	if (!child) return;  /* focus leaving this notebook */
+
+	GtkNotebook *nb = GTK_NOTEBOOK(container);
+	if (focused_editor_nb == nb) return;  /* already the focused notebook, no change */
+
+	focused_editor_nb = nb;
+
+	/* Trigger the full UI update (symbols, statusbar, window title, etc.)
+	 * for the newly active document. */
+	GeanyDocument *doc = document_get_from_notebook_child(child);
+	if (doc)
+		callbacks_handle_switch_page(doc);
+}
+
+
+gboolean notebook_has_editor_tabs(GtkNotebook *nb)
+{
+	if (!nb) return FALSE;
+	gint n = gtk_notebook_get_n_pages(nb);
+	for (gint i = 0; i < n; i++)
+	{
+		GtkWidget *page = gtk_notebook_get_nth_page(nb, i);
+		if (page && document_get_from_notebook_child(page))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+
+void notebook_move_editor_tab(GtkNotebook *src, gint page_num, GtkNotebook *dst, gint pos)
+{
+	GtkWidget *child = gtk_notebook_get_nth_page(src, page_num);
+	if (!child) return;
+
+	/* Ensure dst is tracked as an editor notebook before the move */
+	notebook_register_editor_notebook(dst);
+
+	GtkWidget *tab_label = gtk_notebook_get_tab_label(src, child);
+	if (tab_label) g_object_ref(tab_label);
+	g_object_ref(child);
+
+	gtk_notebook_remove_page(src, page_num);
+
+	gint new_page = gtk_notebook_insert_page(dst, child, tab_label, pos);
+
+	if (tab_label) g_object_unref(tab_label);
+	g_object_unref(child);
+
+	gtk_notebook_set_tab_reorderable(dst, child, TRUE);
+	gtk_notebook_set_current_page(dst, new_page);
+	focused_editor_nb = dst;
+
+	/* If src lost all editor tabs and is not the primary notebook, unregister it */
+	if (src != GTK_NOTEBOOK(main_widgets.notebook) && !notebook_has_editor_tabs(src))
+		notebook_unregister_editor_notebook(src);
+}
+
+
+void notebook_move_doc_to_panel(GeanyDocument *doc, const gchar *panel_name)
+{
+	if (!doc || !panel_name || !*panel_name) return;
+
+	GeanyPanel *target = NULL;
+	for (GList *l = all_panels; l; l = l->next)
+	{
+		GeanyPanel *p = (GeanyPanel *)l->data;
+		if (p->name && g_str_equal(p->name, panel_name)) { target = p; break; }
+	}
+	if (!target) return;
+
+	GtkNotebook *src_nb = notebook_find_for_doc(doc);
+	if (!src_nb || GTK_NOTEBOOK(target->notebook) == src_nb) return;
+
+	GtkWidget *nb_child = editor_find_notebook_child(doc);
+	if (!nb_child) return;
+	gint page_num = gtk_notebook_page_num(src_nb, nb_child);
+	if (page_num < 0) return;
+
+	notebook_move_editor_tab(src_nb, page_num, GTK_NOTEBOOK(target->notebook), -1);
+}
+
+
+void notebook_remove_page_in(GtkNotebook *nb, gint page_num)
+{
+	gint current = gtk_notebook_get_current_page(nb);
+
+	if (page_num == current && gtk_notebook_get_n_pages(nb) > 1)
+	{
+		gint next_page;
+		if (file_prefs.tab_order_ltr)
+			next_page = current + 1;
+		else if (current > 0)
+			next_page = current - 1;
+		else
+			next_page = current + 1;
+
+		/* Clamp: after removal there will be one fewer page */
+		if (next_page >= gtk_notebook_get_n_pages(nb))
+			next_page = gtk_notebook_get_n_pages(nb) - 2;
+		if (next_page >= 0)
+			gtk_notebook_set_current_page(nb, next_page);
+	}
+
+	gtk_notebook_remove_page(nb, page_num);
+}
 
 
 static void update_mru_docs_head(GeanyDocument *doc)
@@ -98,11 +260,18 @@ static void on_notebook_switch_page(GtkNotebook *notebook,
 {
 	GeanyDocument *new;
 
-	new = document_get_from_page(page_num);
+	/* Track which editor notebook was most recently active */
+	focused_editor_nb = notebook;
+
+	if (!mru_docs)
+		return; /* notebook_init() hasn't run yet */
+
+	/* Use the page widget directly so this works for any editor notebook */
+	new = page ? document_get_from_notebook_child((GtkWidget *)page) : NULL;
 
 	/* insert the very first document (when adding the second document
 	 * and switching to it) */
-	if (g_queue_get_length(mru_docs) == 0 && gtk_notebook_get_n_pages(notebook) == 2)
+	if (g_queue_get_length(mru_docs) == 0 && notebook_get_total_editor_pages() == 2)
 		update_mru_docs_head(document_get_current());
 
 	if (!switch_in_progress)
@@ -116,8 +285,8 @@ static void on_document_close(GObject *obj, GeanyDocument *doc)
 	{
 		g_queue_remove(mru_docs, doc);
 		/* this prevents the pop up window from showing when there's a single
-		 * document */
-		if (gtk_notebook_get_n_pages(GTK_NOTEBOOK(main_widgets.notebook)) == 2)
+		 * document (count all editor notebooks) */
+		if (notebook_get_total_editor_pages() == 2)
 			g_queue_clear(mru_docs);
 	}
 }
@@ -434,9 +603,12 @@ static void on_open_in_new_window_activate(GtkMenuItem *menuitem, gpointer user_
 
 static gboolean has_tabs_on_right(GeanyDocument *doc)
 {
-	GtkNotebook *nb = GTK_NOTEBOOK(main_widgets.notebook);
+	GtkNotebook *nb = notebook_find_for_doc(doc);
+	if (!nb) return FALSE;
+	GtkWidget *child = editor_find_notebook_child(doc);
+	if (!child) return FALSE;
 	gint total_pages = gtk_notebook_get_n_pages(nb);
-	gint doc_page = document_get_notebook_page(doc);
+	gint doc_page = gtk_notebook_page_num(nb, child);
 	return total_pages > (doc_page + 1);
 }
 
@@ -444,18 +616,77 @@ static gboolean has_tabs_on_right(GeanyDocument *doc)
 static void on_close_documents_right_activate(GtkMenuItem *menuitem, GeanyDocument *doc)
 {
 	g_return_if_fail(has_tabs_on_right(doc));
-	GtkNotebook *nb = GTK_NOTEBOOK(main_widgets.notebook);
+	GtkNotebook *nb = notebook_find_for_doc(doc);
+	if (!nb) return;
+	GtkWidget *child = editor_find_notebook_child(doc);
 	gint current_page = gtk_notebook_get_current_page(nb);
-	gint doc_page = document_get_notebook_page(doc);
+	gint doc_page = child ? gtk_notebook_page_num(nb, child) : -1;
+	if (doc_page < 0) return;
 	for (gint i = doc_page + 1; i < gtk_notebook_get_n_pages(nb); )
 	{
-		if (! document_close(document_get_from_page(i)))
-			i++; // only increment if tab wasn't closed
+		GtkWidget *page_widget = gtk_notebook_get_nth_page(nb, i);
+		GeanyDocument *page_doc = page_widget ? document_get_from_notebook_child(page_widget) : NULL;
+		if (!page_doc || !document_close(page_doc))
+			i++; /* only increment if tab wasn't closed */
 	}
 	/* keep the current tab to the original one unless it has been closed, in
 	 * which case use the activated one */
 	gtk_notebook_set_current_page(nb, MIN(current_page, doc_page));
 }
+
+
+/* --- Editor tab panel management callbacks --- */
+
+static void on_editor_tab_move_to(GtkMenuItem *item, gpointer user_data)
+{
+	GeanyDocument *doc = g_object_get_data(G_OBJECT(item), "doc");
+	GeanyPanel *target = (GeanyPanel *)user_data;
+	if (!doc || !target) return;
+
+	GtkNotebook *src_nb = notebook_find_for_doc(doc);
+	if (!src_nb || src_nb == GTK_NOTEBOOK(target->notebook)) return;
+
+	GtkWidget *child = editor_find_notebook_child(doc);
+	if (!child) return;
+	gint page_num = gtk_notebook_page_num(src_nb, child);
+	if (page_num < 0) return;
+
+	notebook_move_editor_tab(src_nb, page_num, GTK_NOTEBOOK(target->notebook), -1);
+	ui_layout_mark_unsaved();
+}
+
+static void on_editor_tab_split(GtkMenuItem *item, gboolean horizontal, gboolean after)
+{
+	GeanyDocument *doc = g_object_get_data(G_OBJECT(item), "doc");
+	if (!doc) return;
+
+	GtkNotebook *nb = notebook_find_for_doc(doc);
+	GeanyPanel *src_panel = nb ? ui_panel_find_by_notebook(nb) : NULL;
+	if (!src_panel) return;
+
+	GeanyPanel *new_panel = ui_panel_split(src_panel, horizontal, after);
+	if (!new_panel) return;
+
+	GtkWidget *child = editor_find_notebook_child(doc);
+	if (!child) return;
+	gint page_num = gtk_notebook_page_num(nb, child);
+	if (page_num < 0) return;
+
+	notebook_move_editor_tab(nb, page_num, GTK_NOTEBOOK(new_panel->notebook), -1);
+	ui_layout_mark_unsaved();
+}
+
+static void on_editor_tab_split_up(GtkMenuItem *item, gpointer data)
+{ on_editor_tab_split(item, FALSE, FALSE); }
+
+static void on_editor_tab_split_down(GtkMenuItem *item, gpointer data)
+{ on_editor_tab_split(item, FALSE, TRUE); }
+
+static void on_editor_tab_split_left(GtkMenuItem *item, gpointer data)
+{ on_editor_tab_split(item, TRUE, FALSE); }
+
+static void on_editor_tab_split_right(GtkMenuItem *item, gpointer data)
+{ on_editor_tab_split(item, TRUE, TRUE); }
 
 
 static void show_tab_bar_popup_menu(GdkEventButton *event, GeanyDocument *doc)
@@ -469,8 +700,27 @@ static void show_tab_bar_popup_menu(GdkEventButton *event, GeanyDocument *doc)
 	/* clear the old menu items */
 	gtk_container_foreach(GTK_CONTAINER(menu), (GtkCallback) (void(*)(void)) gtk_widget_destroy, NULL);
 
-	ui_menu_add_document_items(GTK_MENU(menu), document_get_current(),
-		G_CALLBACK(tab_bar_menu_activate_cb));
+	/* Show only documents in the same panel as the right-clicked tab */
+	GtkNotebook *ctx_nb = doc ? notebook_find_for_doc(doc) : notebook_get_focused_editor();
+	if (ctx_nb)
+	{
+		GeanyDocument *active = document_get_current();
+		gint n = gtk_notebook_get_n_pages(ctx_nb);
+		for (gint i = 0; i < n; i++)
+		{
+			GtkWidget *page = gtk_notebook_get_nth_page(ctx_nb, i);
+			GeanyDocument *d = page ? document_get_from_notebook_child(page) : NULL;
+			if (!d) continue;
+
+			GtkWidget *menu_item = gtk_menu_item_new_with_label(DOC_FILENAME(d));
+			if (d == active)
+				gtk_widget_set_sensitive(menu_item, FALSE);
+			g_signal_connect(menu_item, "activate",
+				G_CALLBACK(tab_bar_menu_activate_cb), d);
+			gtk_widget_show(menu_item);
+			gtk_container_add(GTK_CONTAINER(menu), menu_item);
+		}
+	}
 
 	menu_item = gtk_separator_menu_item_new();
 	gtk_widget_show(menu_item);
@@ -484,6 +734,60 @@ static void show_tab_bar_popup_menu(GdkEventButton *event, GeanyDocument *doc)
 	/* disable if not on disk */
 	if (doc == NULL || !doc->real_path)
 		gtk_widget_set_sensitive(menu_item, FALSE);
+
+	/* Panel management: Move To and Split (only when right-clicked on a tab) */
+	if (doc != NULL)
+	{
+		menu_item = gtk_separator_menu_item_new();
+		gtk_widget_show(menu_item);
+		gtk_container_add(GTK_CONTAINER(menu), menu_item);
+
+		/* Move To submenu */
+		GtkWidget *move_menu = gtk_menu_new();
+		menu_item = gtk_menu_item_new_with_label(_("Move To"));
+		gtk_menu_item_set_submenu(GTK_MENU_ITEM(menu_item), move_menu);
+		gtk_widget_show(menu_item);
+		gtk_container_add(GTK_CONTAINER(menu), menu_item);
+
+		GtkNotebook *doc_nb = notebook_find_for_doc(doc);
+		gboolean has_targets = FALSE;
+		for (GList *l = all_panels; l; l = l->next)
+		{
+			GeanyPanel *p = (GeanyPanel *)l->data;
+			GtkWidget *sub = gtk_menu_item_new_with_label(p->name ? p->name : _("Unnamed"));
+			g_object_set_data(G_OBJECT(sub), "doc", doc);
+			g_signal_connect(sub, "activate", G_CALLBACK(on_editor_tab_move_to), p);
+			/* Disable the current panel */
+			if (doc_nb && GTK_NOTEBOOK(p->notebook) == doc_nb)
+				gtk_widget_set_sensitive(sub, FALSE);
+			gtk_widget_show(sub);
+			gtk_container_add(GTK_CONTAINER(move_menu), sub);
+			has_targets = TRUE;
+		}
+		if (!has_targets)
+		{
+			GtkWidget *sub = gtk_menu_item_new_with_label(_("(no panels available)"));
+			gtk_widget_set_sensitive(sub, FALSE);
+			gtk_widget_show(sub);
+			gtk_container_add(GTK_CONTAINER(move_menu), sub);
+		}
+
+		/* Split items */
+		const struct { const gchar *label; GCallback cb; } splits[] = {
+			{ N_("Split Up"),    G_CALLBACK(on_editor_tab_split_up)    },
+			{ N_("Split Down"),  G_CALLBACK(on_editor_tab_split_down)  },
+			{ N_("Split Left"),  G_CALLBACK(on_editor_tab_split_left)  },
+			{ N_("Split Right"), G_CALLBACK(on_editor_tab_split_right) },
+		};
+		for (gsize i = 0; i < G_N_ELEMENTS(splits); i++)
+		{
+			menu_item = gtk_menu_item_new_with_label(_(splits[i].label));
+			g_object_set_data(G_OBJECT(menu_item), "doc", doc);
+			g_signal_connect(menu_item, "activate", splits[i].cb, NULL);
+			gtk_widget_show(menu_item);
+			gtk_container_add(GTK_CONTAINER(menu), menu_item);
+		}
+	}
 
 	menu_item = gtk_separator_menu_item_new();
 	gtk_widget_show(menu_item);
@@ -575,6 +879,31 @@ static gboolean notebook_tab_bar_scroll_cb(GtkWidget *widget, GdkEventScroll *ev
 }
 
 
+void notebook_register_editor_notebook(GtkNotebook *nb)
+{
+	if (!nb || g_list_find(editor_notebooks, nb)) return;
+	editor_notebooks = g_list_append(editor_notebooks, nb);
+	g_signal_connect(nb, "switch-page", G_CALLBACK(on_notebook_switch_page), NULL);
+	/* switch-page-after: drives UI updates (symbols, statusbar, title) on tab switch */
+	callbacks_connect_editor_notebook(nb);
+	/* set-focus-child: drives UI updates when clicking in editor text area (no tab switch) */
+	g_signal_connect(nb, "set-focus-child",
+	                 G_CALLBACK(on_editor_notebook_set_focus_child), NULL);
+}
+
+
+void notebook_unregister_editor_notebook(GtkNotebook *nb)
+{
+	if (!nb) return;
+	editor_notebooks = g_list_remove(editor_notebooks, nb);
+	g_signal_handlers_disconnect_by_func(nb, on_notebook_switch_page, NULL);
+	callbacks_disconnect_editor_notebook(nb);
+	g_signal_handlers_disconnect_by_func(nb, on_editor_notebook_set_focus_child, NULL);
+	if (focused_editor_nb == nb)
+		focused_editor_nb = editor_notebooks ? GTK_NOTEBOOK(editor_notebooks->data) : NULL;
+}
+
+
 void notebook_init(void)
 {
 	g_signal_connect_after(main_widgets.notebook, "button-press-event",
@@ -584,8 +913,6 @@ void notebook_init(void)
 		G_CALLBACK(on_window_drag_data_received), NULL);
 
 	mru_docs = g_queue_new();
-	g_signal_connect(main_widgets.notebook, "switch-page",
-		G_CALLBACK(on_notebook_switch_page), NULL);
 	g_signal_connect(geany_object, "document-close",
 		G_CALLBACK(on_document_close), NULL);
 
@@ -594,6 +921,10 @@ void notebook_init(void)
 
 	/* in case the switch dialog misses an event while drawing the dialog */
 	g_signal_connect(main_widgets.window, "key-release-event", G_CALLBACK(on_key_release_event), NULL);
+
+	/* Register the primary editor notebook and its switch-page signal */
+	notebook_register_editor_notebook(GTK_NOTEBOOK(main_widgets.notebook));
+	focused_editor_nb = GTK_NOTEBOOK(main_widgets.notebook);
 
 	setup_tab_dnd();
 }
@@ -623,10 +954,10 @@ notebook_page_reordered_cb(GtkNotebook *notebook, GtkWidget *child, guint page_n
 }
 
 
-/* call this after the number of tabs in main_widgets.notebook changes. */
+/* call this after the number of tabs in any editor notebook changes. */
 static void tab_count_changed(void)
 {
-	switch (gtk_notebook_get_n_pages(GTK_NOTEBOOK(main_widgets.notebook)))
+	switch (notebook_get_total_editor_pages())
 	{
 		case 0:
 		/* Enables DnD for dropping files into the empty notebook widget */
@@ -762,11 +1093,14 @@ gint notebook_new_tab(GeanyDocument *this)
 
 	document_update_tab_label(this);
 
+	/* Open new tabs in the currently focused editor notebook */
+	GtkNotebook *target_nb = notebook_get_focused_editor();
+
 	if (main_status.opening_session_files)
 		cur_page = -1; /* last page */
 	else if (file_prefs.tab_order_beside)
 	{
-		cur_page = gtk_notebook_get_current_page(GTK_NOTEBOOK(main_widgets.notebook));
+		cur_page = gtk_notebook_get_current_page(target_nb);
 		if (file_prefs.tab_order_ltr)
 			cur_page++;
 	}
@@ -777,13 +1111,12 @@ gint notebook_new_tab(GeanyDocument *this)
 
 	/* used by document_get_from_notebook_child() */
 	g_object_set_data(G_OBJECT(vbox), "geany_document", this);
-	tabnum = gtk_notebook_insert_page_menu(GTK_NOTEBOOK(main_widgets.notebook), vbox,
-		ebox, NULL, cur_page);
+	tabnum = gtk_notebook_insert_page_menu(target_nb, vbox, ebox, NULL, cur_page);
 
 	tab_count_changed();
 
 	/* enable tab DnD */
-	gtk_notebook_set_tab_reorderable(GTK_NOTEBOOK(main_widgets.notebook), vbox, TRUE);
+	gtk_notebook_set_tab_reorderable(target_nb, vbox, TRUE);
 
 	return tabnum;
 }
