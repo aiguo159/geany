@@ -47,6 +47,7 @@
 #include "keybindings.h"
 #include "main.h"
 #include "navqueue.h"
+#include "notebook.h"
 #include "pluginextension.h"
 #include "prefs.h"
 #include "projectprivate.h"
@@ -295,6 +296,12 @@ static gboolean on_editor_button_press_event(GtkWidget *widget, GdkEventButton *
 {
 	GeanyEditor *editor = data;
 	GeanyDocument *doc = editor->document;
+
+	/* Ensure the clicked sci widget is the active one (handles secondary views).
+	 * button-press fires before focus-in, so activate proactively here. */
+	ScintillaObject *clicked_sci = SCINTILLA(widget);
+	if (editor->sci != clicked_sci)
+		editor_activate_sci(editor, clicked_sci);
 
 	/* it's very unlikely we got a 'real' click even on 0, 0, so assume it is a
 	 * fake event to show the editor menu triggered by a key event where we want to use the
@@ -4830,6 +4837,12 @@ static gboolean on_editor_focus_in(GtkWidget *widget, GdkEventFocus *event, gpoi
 {
 	GeanyEditor *editor = user_data;
 
+	/* If this sci is not currently active (e.g. switching from a secondary view back to
+	 * primary, or switching between secondary views), activate it now. */
+	ScintillaObject *focused_sci = SCINTILLA(widget);
+	if (editor->sci != focused_sci)
+		editor_activate_sci(editor, focused_sci);
+
 	editor_check_colourise(editor);
 	return FALSE;
 }
@@ -5029,6 +5042,369 @@ ScintillaObject *editor_create_widget(GeanyEditor *editor)
 }
 
 
+/* --- Secondary view (multi-panel same-file views) --- */
+
+/* Private struct tracking one secondary view of a document. */
+typedef struct
+{
+	ScintillaObject *sci;
+	GtkWidget       *container;   /* the vbox notebook page */
+	GeanyEditor     *editor;      /* back-pointer for close callback */
+} GeanySecondaryView;
+
+
+/* Update tab labels of all secondary views to "(2)", "(3)" etc. */
+static void editor_renumber_secondary_views(GeanyEditor *editor)
+{
+	if (!editor || !editor->document)
+		return;
+	gchar *basename = g_path_get_basename(DOC_FILENAME(editor->document));
+	gint n = 2;
+	for (GList *l = editor->secondary_scis; l; l = l->next, n++)
+	{
+		GeanySecondaryView *v = l->data;
+		GtkWidget *lbl = g_object_get_data(G_OBJECT(v->container), "geany_tab_label_widget");
+		if (lbl)
+		{
+			gchar *text = g_strdup_printf("%s (%d)", basename, n);
+			gtk_label_set_text(GTK_LABEL(lbl), text);
+			g_free(text);
+		}
+		/* Keep the stored view number in sync for ui_tab_get_label_text */
+		g_object_set_data(G_OBJECT(v->container), "geany_view_num", GINT_TO_POINTER(n));
+	}
+	g_free(basename);
+}
+
+
+/* Swap the active Scintilla widget to new_sci and reconnect sci-notify. */
+void editor_activate_sci(GeanyEditor *editor, ScintillaObject *new_sci)
+{
+	g_return_if_fail(editor != NULL && new_sci != NULL);
+	if (editor->sci == new_sci)
+		return;
+
+	/* Disconnect sci-notify from the previously active sci */
+	if (editor->sci && editor->sci_notify_handler_id)
+		g_signal_handler_disconnect(G_OBJECT(editor->sci), editor->sci_notify_handler_id);
+
+	editor->sci = new_sci;
+
+	/* Reconnect sci-notify to the newly active sci */
+	editor->sci_notify_handler_id = g_signal_connect(new_sci, "sci-notify",
+		G_CALLBACK(editor_sci_notify_cb), editor);
+}
+
+
+static void secondary_view_close(GeanySecondaryView *view)
+{
+	GeanyEditor *editor = view->editor;
+
+	/* If this secondary is active, swap back to primary first */
+	if (editor && editor->sci == view->sci)
+		editor_activate_sci(editor, editor->primary_sci);
+
+	/* Remove from the secondary_scis list */
+	if (editor)
+		editor->secondary_scis = g_list_remove(editor->secondary_scis, view);
+
+	/* Remove the page from its notebook (destroys the vbox + sci child) */
+	GtkWidget *container = view->container;
+	GtkWidget *parent = gtk_widget_get_parent(container);
+	if (GTK_IS_NOTEBOOK(parent))
+	{
+		gint page = gtk_notebook_page_num(GTK_NOTEBOOK(parent), container);
+		if (page >= 0)
+			gtk_notebook_remove_page(GTK_NOTEBOOK(parent), page);
+	}
+	else
+		gtk_widget_destroy(container);
+
+	/* Renumber remaining secondary views */
+	if (editor)
+		editor_renumber_secondary_views(editor);
+
+	g_free(view);
+}
+
+
+static void on_secondary_view_close_clicked(GtkButton *button, gpointer user_data)
+{
+	secondary_view_close(user_data);
+}
+
+
+static void on_secondary_view_close_menu(GtkMenuItem *item, gpointer user_data)
+{
+	secondary_view_close(user_data);
+}
+
+
+/* Switch notebook to an arbitrary page widget. */
+static void on_secondary_tab_list_switch(GtkMenuItem *item, gpointer data)
+{
+	GtkWidget *page = data;
+	GtkWidget *parent = gtk_widget_get_parent(page);
+	if (GTK_IS_NOTEBOOK(parent))
+		gtk_notebook_set_current_page(GTK_NOTEBOOK(parent),
+		                              gtk_notebook_page_num(GTK_NOTEBOOK(parent), page));
+}
+
+
+/* Move a secondary view's container from its current notebook to a new panel. */
+static void on_secondary_view_move_to(GtkMenuItem *item, gpointer data)
+{
+	GeanySecondaryView *view  = data;
+	GeanyPanel         *target = g_object_get_data(G_OBJECT(item), "target_panel");
+	if (!target)
+		return;
+
+	GtkWidget *container  = view->container;
+	GtkWidget *old_parent = gtk_widget_get_parent(container);
+	if (!GTK_IS_NOTEBOOK(old_parent))
+		return;
+	GtkNotebook *src_nb = GTK_NOTEBOOK(old_parent);
+	if (src_nb == GTK_NOTEBOOK(target->notebook))
+		return;
+
+	gint page_num = gtk_notebook_page_num(src_nb, container);
+	if (page_num < 0)
+		return;
+
+	/* Grab the tab label widget before the page is removed. */
+	GtkWidget *tab_label = gtk_notebook_get_tab_label(src_nb, container);
+	g_object_ref(container);
+	if (tab_label)
+		g_object_ref(tab_label);
+
+	gtk_notebook_remove_page(src_nb, page_num);
+
+	/* Ensure target notebook is tracked for editor focus. */
+	notebook_register_editor_notebook(GTK_NOTEBOOK(target->notebook));
+
+	gint new_page = gtk_notebook_insert_page(GTK_NOTEBOOK(target->notebook),
+	                                         container, tab_label, -1);
+	gtk_notebook_set_tab_reorderable(GTK_NOTEBOOK(target->notebook), container, TRUE);
+	gtk_notebook_set_current_page(GTK_NOTEBOOK(target->notebook), new_page);
+
+	g_object_unref(container);
+	if (tab_label)
+		g_object_unref(tab_label);
+}
+
+
+static gboolean on_secondary_view_tab_click(GtkWidget *widget, GdkEventButton *event,
+                                            gpointer data)
+{
+	if (event->type != GDK_BUTTON_PRESS || event->button != 3)
+		return FALSE;
+
+	GeanySecondaryView *view = data;
+	GtkWidget *menu = gtk_menu_new();
+	GtkWidget *mi;
+
+	/* --- Tab list: all pages in the current notebook --- */
+	GtkWidget *nb_widget = gtk_widget_get_parent(view->container);
+	if (GTK_IS_NOTEBOOK(nb_widget))
+	{
+		GtkNotebook *nb = GTK_NOTEBOOK(nb_widget);
+		gint n = gtk_notebook_get_n_pages(nb);
+		for (gint i = 0; i < n; i++)
+		{
+			GtkWidget *page = gtk_notebook_get_nth_page(nb, i);
+			gchar *label_text = ui_tab_get_label_text(nb, page);
+			if (!label_text)
+				continue;
+			mi = gtk_menu_item_new_with_label(label_text);
+			g_free(label_text);
+			g_signal_connect(mi, "activate",
+			                 G_CALLBACK(on_secondary_tab_list_switch), page);
+			if (page == view->container)
+				gtk_widget_set_sensitive(mi, FALSE);
+			gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+		}
+		if (n > 0)
+		{
+			mi = gtk_separator_menu_item_new();
+			gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+		}
+	}
+
+	/* --- Move View To submenu --- */
+	GtkWidget *move_menu = gtk_menu_new();
+	mi = gtk_menu_item_new_with_label(_("Move View To"));
+	gtk_menu_item_set_submenu(GTK_MENU_ITEM(mi), move_menu);
+	gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+
+	for (GList *l = all_panels; l; l = l->next)
+	{
+		GeanyPanel *p = l->data;
+		GtkWidget *sub = gtk_menu_item_new_with_label(p->name ? p->name : _("Unnamed"));
+		g_object_set_data(G_OBJECT(sub), "target_panel", p);
+		g_signal_connect(sub, "activate", G_CALLBACK(on_secondary_view_move_to), view);
+		if (GTK_IS_NOTEBOOK(nb_widget) &&
+		    GTK_NOTEBOOK(p->notebook) == GTK_NOTEBOOK(nb_widget))
+			gtk_widget_set_sensitive(sub, FALSE);
+		gtk_menu_shell_append(GTK_MENU_SHELL(move_menu), sub);
+	}
+
+	/* --- Close View --- */
+	mi = gtk_separator_menu_item_new();
+	gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+
+	mi = gtk_menu_item_new_with_label(_("Close View"));
+	g_signal_connect(mi, "activate", G_CALLBACK(on_secondary_view_close_menu), view);
+	gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+
+	gtk_widget_show_all(menu);
+	gtk_menu_popup_at_pointer(GTK_MENU(menu), (GdkEvent *)event);
+	return TRUE;
+}
+
+
+/* Open a secondary view of doc in target_nb.  Caller should call
+ * notebook_register_editor_notebook(target_nb) first so set-focus-child fires. */
+void editor_open_secondary_view(GeanyDocument *doc, GtkNotebook *target_nb)
+{
+	g_return_if_fail(doc && doc->editor && doc->editor->primary_sci && target_nb);
+
+	GeanyEditor *editor = doc->editor;
+
+	/* Create a new ScintillaObject.  Because editor->sci != NULL, create_new_sci()
+	 * will NOT connect the standard signals — we do it ourselves below. */
+	ScintillaObject *new_sci = editor_create_widget(editor);
+
+	/* Share the same Scintilla document buffer */
+	gpointer sdoc = (gpointer) scintilla_send_message(editor->primary_sci,
+		SCI_GETDOCPOINTER, 0, 0);
+	scintilla_send_message(new_sci, SCI_SETDOCPOINTER, 0, (sptr_t) sdoc);
+
+	/* Sync position to current cursor */
+	gint pos = sci_get_current_position(editor->sci);
+	sci_set_current_position(new_sci, pos, TRUE);
+
+	/* Apply syntax highlighting */
+	highlighting_set_styles(new_sci, doc->file_type);
+
+	/* Connect the full set of editor signals (same as the primary sci) */
+	g_signal_connect(new_sci, "button-press-event",
+		G_CALLBACK(on_editor_button_press_event), editor);
+	g_signal_connect(new_sci, "scroll-event",
+		G_CALLBACK(on_editor_scroll_event), editor);
+	g_signal_connect(new_sci, "motion-notify-event",
+		G_CALLBACK(on_motion_event), NULL);
+	g_signal_connect(new_sci, "focus-in-event",
+		G_CALLBACK(on_editor_focus_in), editor);
+	g_signal_connect(new_sci, "draw",
+		G_CALLBACK(on_editor_draw), editor);
+
+	gtk_widget_show(GTK_WIDGET(new_sci));
+
+	/* Build container vbox (the notebook page widget) */
+	GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+	gtk_box_pack_start(GTK_BOX(vbox), GTK_WIDGET(new_sci), TRUE, TRUE, 0);
+
+	/* Track the view */
+	GeanySecondaryView *view = g_new0(GeanySecondaryView, 1);
+	view->sci       = new_sci;
+	view->container = vbox;
+	view->editor    = editor;
+	editor->secondary_scis = g_list_append(editor->secondary_scis, view);
+
+	/* GObject data so document_get_from_notebook_child() returns the doc,
+	 * and so on_panel_page_added() skips it, and so we can identify it
+	 * as a secondary (not a primary editor tab).
+	 * Store the view struct pointer (non-NULL truthy, and retrievable for close). */
+	g_object_set_data(G_OBJECT(vbox), "geany_document", doc);
+	g_object_set_data(G_OBJECT(vbox), "geany_secondary_view", view);
+
+	/* Build tab label:  "filename (N)"  + close button.
+	 * N = 2 for the first secondary view, 3 for the second, etc. */
+	gchar *basename  = g_path_get_basename(DOC_FILENAME(doc));
+	gint   view_num  = g_list_length(editor->secondary_scis) + 1;
+	gchar *tab_title = g_strdup_printf("%s (%d)", basename, view_num);
+	g_free(basename);
+
+	GtkWidget *label = gtk_label_new(tab_title);
+	g_free(tab_title);
+	/* Store label for renumbering, and view number for full-path menu display */
+	g_object_set_data(G_OBJECT(vbox), "geany_tab_label_widget", label);
+	g_object_set_data(G_OBJECT(vbox), "geany_view_num", GINT_TO_POINTER(view_num));
+
+	GtkWidget *img = gtk_image_new_from_stock(GTK_STOCK_CLOSE, GTK_ICON_SIZE_MENU);
+	GtkWidget *btn = gtk_button_new();
+	gtk_button_set_relief(GTK_BUTTON(btn), GTK_RELIEF_NONE);
+	gtk_button_set_focus_on_click(GTK_BUTTON(btn), FALSE);
+	gtk_widget_set_name(btn, "geany-close-tab-button");
+	gtk_container_add(GTK_CONTAINER(btn), img);
+	g_signal_connect(btn, "clicked", G_CALLBACK(on_secondary_view_close_clicked), view);
+
+	GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+	gtk_box_pack_start(GTK_BOX(hbox), label, FALSE, FALSE, 0);
+	gtk_box_pack_start(GTK_BOX(hbox), btn,   FALSE, FALSE, 0);
+
+	/* Wrap in event box to capture right-click (prevents GTK notebook popup) */
+	GtkWidget *ebox = gtk_event_box_new();
+	gtk_event_box_set_visible_window(GTK_EVENT_BOX(ebox), FALSE);
+	gtk_container_add(GTK_CONTAINER(ebox), hbox);
+	g_signal_connect(ebox, "button-press-event",
+	                 G_CALLBACK(on_secondary_view_tab_click), view);
+
+	gtk_widget_show_all(ebox);
+	gtk_widget_show_all(vbox);
+
+	gint page = gtk_notebook_insert_page(target_nb, vbox, ebox, -1);
+	gtk_notebook_set_tab_reorderable(target_nb, vbox, TRUE);
+	gtk_notebook_set_current_page(target_nb, page);
+}
+
+
+/* Close all secondary views hosted in nb (call before destroying a panel's notebook). */
+void editor_close_secondary_views_in_notebook(GtkNotebook *nb)
+{
+	g_return_if_fail(nb != NULL);
+	/* Iterate backwards so index shifting on removal is not an issue */
+	gint n = gtk_notebook_get_n_pages(nb);
+	for (gint i = n - 1; i >= 0; i--)
+	{
+		GtkWidget *page = gtk_notebook_get_nth_page(nb, i);
+		GeanySecondaryView *view = page ?
+			g_object_get_data(G_OBJECT(page), "geany_secondary_view") : NULL;
+		if (view)
+			secondary_view_close(view);
+	}
+}
+
+
+/* Destroy all secondary views of editor (call before removing primary from notebook). */
+void editor_destroy_all_secondary_views(GeanyEditor *editor)
+{
+	if (!editor || !editor->secondary_scis)
+		return;
+
+	/* If a secondary is active, swap back to primary first (while primary still alive) */
+	if (editor->primary_sci && editor->sci != editor->primary_sci)
+		editor_activate_sci(editor, editor->primary_sci);
+
+	for (GList *l = editor->secondary_scis; l; l = l->next)
+	{
+		GeanySecondaryView *view = l->data;
+		GtkWidget *parent = gtk_widget_get_parent(view->container);
+		if (GTK_IS_NOTEBOOK(parent))
+		{
+			gint page = gtk_notebook_page_num(GTK_NOTEBOOK(parent), view->container);
+			if (page >= 0)
+				gtk_notebook_remove_page(GTK_NOTEBOOK(parent), page);
+		}
+		else
+			gtk_widget_destroy(view->container);
+		g_free(view);
+	}
+	g_list_free(editor->secondary_scis);
+	editor->secondary_scis = NULL;
+}
+
+
 GeanyEditor *editor_create(GeanyDocument *doc)
 {
 	const GeanyIndentPrefs *iprefs = get_default_indent_prefs();
@@ -5043,6 +5419,7 @@ GeanyEditor *editor_create(GeanyDocument *doc)
 	editor->line_breaking = FALSE;
 
 	editor->sci = editor_create_widget(editor);
+	editor->primary_sci = editor->sci;  /* primary never changes after creation */
 	return editor;
 }
 
@@ -5050,6 +5427,7 @@ GeanyEditor *editor_create(GeanyDocument *doc)
 /* in case we need to free some fields in future */
 void editor_destroy(GeanyEditor *editor)
 {
+	editor_destroy_all_secondary_views(editor);
 	g_free(editor);
 }
 

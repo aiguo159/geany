@@ -61,6 +61,11 @@ void notebook_unregister_editor_notebook(GtkNotebook *nb);
 /* Returns the currently focused editor notebook (never NULL). */
 GtkNotebook *notebook_get_focused_editor(void);
 
+/* Returns the last document that was active in any editor panel.
+ * Falls back to document_get_current() if no tracking has occurred yet.
+ * Use this for non-editor widgets that need the most recently focused editor doc. */
+GeanyDocument *notebook_get_last_active_document(void);
+
 /* Find the editor notebook that contains doc; returns NULL if not found. */
 GtkNotebook *notebook_find_for_doc(GeanyDocument *doc);
 

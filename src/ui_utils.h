@@ -114,10 +114,20 @@ struct _GeanyPanel
 	GtkWidget *notebook;
 	GList *components;      /* List of GeanyComponent attached to this panel */
 	gboolean is_editor_panel; /* TRUE if it's the editor panel */
+	gboolean is_immutable;  /* TRUE for the 3 built-in panels; hides Panel submenu */
 };
 
 GeanyComponent *ui_component_new(const gchar *id, const gchar *name, GtkWidget *widget, GtkWidget *tab_label);
 void ui_component_free(GeanyComponent *comp);
+
+/* Append a separator + "Panel ▶ [name / Rename / Close]" submenu to menu.
+ * No-op if panel is NULL or immutable. */
+void ui_panel_append_panel_submenu(GtkWidget *menu, GeanyPanel *panel);
+
+/* Get the display text for any notebook tab (primary editor, secondary view, or component).
+ * Returns an allocated string; caller must g_free() the result.
+ * Returns NULL if no text can be determined. */
+gchar *ui_tab_get_label_text(GtkNotebook *nb, GtkWidget *page);
 
 GeanyPanel *ui_panel_new(GtkWidget *notebook, gboolean is_editor_panel, const gchar *name);
 void ui_panel_free(GeanyPanel *panel);

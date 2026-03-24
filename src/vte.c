@@ -32,6 +32,7 @@
 
 #include "callbacks.h"
 #include "document.h"
+#include "notebook.h"
 #include "geanyobject.h"
 #include "msgwindow.h"
 #include "prefs.h"
@@ -919,7 +920,7 @@ static void vte_popup_menu_clicked(GtkMenuItem *menuitem, gpointer user_data)
 		}
 		case POPUP_CHANGEPATH:
 		{
-			GeanyDocument *doc = document_get_current();
+			GeanyDocument *doc = notebook_get_last_active_document();
 			if (doc != NULL)
 				vte_cwd(doc->file_name, TRUE);
 			break;

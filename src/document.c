@@ -254,7 +254,11 @@ static GtkWidget *document_get_notebook_child(GeanyDocument *doc)
 
 	g_return_val_if_fail(doc != NULL, NULL);
 
-	child = GTK_WIDGET(doc->editor->sci);
+	/* Use primary_sci to find the primary tab, not the currently active sci
+	 * (which may be a secondary view in a different panel). */
+	ScintillaObject *primary = (doc->editor->primary_sci)
+		? doc->editor->primary_sci : doc->editor->sci;
+	child = GTK_WIDGET(primary);
 	parent = gtk_widget_get_parent(child);
 	/* search for the direct notebook child, mirroring document_get_from_page() */
 	while (parent && ! GTK_IS_NOTEBOOK(parent))
@@ -671,6 +675,10 @@ static gboolean remove_page_for_doc(GeanyDocument *doc)
 	doc->is_valid = FALSE;
 	doc->id = 0;
 
+	/* Destroy all secondary views first (while primary sci is still alive) */
+	if (doc->editor)
+		editor_destroy_all_secondary_views(doc->editor);
+
 	/* Find the notebook containing this document */
 	GtkNotebook *nb = notebook_find_for_doc(doc);
 	GtkWidget *child = document_get_notebook_child(doc);
@@ -853,7 +861,8 @@ GeanyDocument *document_new_file(const gchar *utf8_filename, GeanyFiletype *ft, 
 #endif
 
 	/* "the" SCI signal (connect after initial setup(i.e. adding text)) */
-	g_signal_connect(doc->editor->sci, "sci-notify", G_CALLBACK(editor_sci_notify_cb), doc->editor);
+	doc->editor->sci_notify_handler_id = g_signal_connect(doc->editor->sci,
+		"sci-notify", G_CALLBACK(editor_sci_notify_cb), doc->editor);
 
 	g_signal_emit_by_name(geany_object, "document-new", doc);
 
@@ -1418,8 +1427,8 @@ GeanyDocument *document_open_file_full(GeanyDocument *doc, const gchar *filename
 		{
 
 			/* "the" SCI signal (connect after initial setup(i.e. adding text)) */
-			g_signal_connect(doc->editor->sci, "sci-notify", G_CALLBACK(editor_sci_notify_cb),
-				doc->editor);
+			doc->editor->sci_notify_handler_id = g_signal_connect(doc->editor->sci,
+				"sci-notify", G_CALLBACK(editor_sci_notify_cb), doc->editor);
 
 			use_ft = (ft != NULL) ? ft : filetypes_detect_from_document(doc);
 		}

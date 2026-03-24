@@ -153,7 +153,10 @@ GType editor_get_type (void);
 typedef struct GeanyEditor
 {
 	struct GeanyDocument	*document;		/**< The document associated with the editor. */
-	ScintillaObject	*sci;			/**< The Scintilla editor @c GtkWidget. */
+	ScintillaObject	*sci;			/**< The currently active Scintilla @c GtkWidget (primary or a secondary view). */
+	ScintillaObject	*primary_sci;	/**< The primary Scintilla widget (the notebook tab); never changes after creation. */
+	GList			*secondary_scis;/**< List of secondary view structs (GeanySecondaryView*); additional views of the same document. */
+	gulong			 sci_notify_handler_id; /**< Signal handler ID for "sci-notify" on the current active sci. */
 	gboolean		 line_wrapping;	/**< @c TRUE if line wrapping is enabled. */
 	gboolean		 auto_indent;	/**< @c TRUE if auto-indentation is enabled. */
 	/** Percentage to scroll view by on paint, if positive. */
@@ -330,6 +333,23 @@ void editor_set_indentation_guides(GeanyEditor *editor);
 void editor_apply_update_prefs(GeanyEditor *editor);
 
 void editor_toggle_fold(GeanyEditor *editor, gint line, gint modifiers);
+
+/* Secondary view (multi-panel same-file views) */
+
+/* Swap the active Scintilla widget to new_sci and reconnect sci-notify.
+ * This is a no-op if new_sci is already the active sci. */
+void editor_activate_sci(GeanyEditor *editor, ScintillaObject *new_sci);
+
+/* Open a new secondary view of doc's file in target_nb.
+ * The secondary view shares the same Scintilla document buffer.
+ * Call notebook_register_editor_notebook(target_nb) first if needed. */
+void editor_open_secondary_view(struct GeanyDocument *doc, GtkNotebook *target_nb);
+
+/* Destroy all secondary views of editor (called before document close). */
+void editor_destroy_all_secondary_views(GeanyEditor *editor);
+
+/* Close all secondary views hosted in a specific notebook (called before panel close). */
+void editor_close_secondary_views_in_notebook(GtkNotebook *nb);
 
 #endif /* GEANY_PRIVATE */
 
