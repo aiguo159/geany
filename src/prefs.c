@@ -1884,6 +1884,13 @@ static void on_layout_apply_clicked(GtkButton *button, gpointer data)
 	g_free(display);
 }
 
+static void on_layout_row_activated(GtkTreeView *treeview, GtkTreePath *path,
+                                    GtkTreeViewColumn *col, gpointer user_data)
+{
+	(void)path; (void)col; (void)user_data;
+	on_layout_apply_clicked(NULL, treeview);
+}
+
 static void on_layout_delete_clicked(GtkButton *button, gpointer data)
 {
 	GtkTreeView *treeview = GTK_TREE_VIEW(data);
@@ -2153,6 +2160,7 @@ void prefs_show_dialog(void)
 				g_signal_connect(btn_apply, "clicked", G_CALLBACK(on_layout_apply_clicked), treeview);
 				g_signal_connect(btn_delete, "clicked", G_CALLBACK(on_layout_delete_clicked), treeview);
 				g_signal_connect(btn_add, "clicked", G_CALLBACK(on_layout_add_clicked), treeview);
+				g_signal_connect(treeview, "row-activated", G_CALLBACK(on_layout_row_activated), NULL);
 
 				gtk_box_pack_start(GTK_BOX(hbox), vbox, FALSE, FALSE, 0);
 				gtk_widget_show_all(hbox);

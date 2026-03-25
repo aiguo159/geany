@@ -884,7 +884,7 @@ static void build_run_cmd(GeanyDocument *doc, guint cmdindex)
 
 		/* show the VTE */
 		gtk_notebook_set_current_page(GTK_NOTEBOOK(msgwindow.notebook), MSG_VTE);
-		gtk_widget_grab_focus(vte_config.vte);
+		if (vte_config.vte) gtk_widget_grab_focus(vte_config.vte);
 		msgwin_show_hide(TRUE);
 
 		run_info[cmdindex].pid = 1;

@@ -904,12 +904,14 @@ static void vte_popup_menu_clicked(GtkMenuItem *menuitem, gpointer user_data)
 	{
 		case POPUP_COPY:
 		{
+			if (!vte_config.vte) break;
 			if (vf->vte_terminal_get_has_selection(VTE_TERMINAL(vte_config.vte)))
 				vf->vte_terminal_copy_clipboard(VTE_TERMINAL(vte_config.vte));
 			break;
 		}
 		case POPUP_PASTE:
 		{
+			if (!vte_config.vte) break;
 			vf->vte_terminal_paste_clipboard(VTE_TERMINAL(vte_config.vte));
 			break;
 		}
@@ -927,6 +929,7 @@ static void vte_popup_menu_clicked(GtkMenuItem *menuitem, gpointer user_data)
 		}
 		case POPUP_RESTARTTERMINAL:
 		{
+			if (!vte_config.vte) break;
 			vte_restart(vte_config.vte);
 			break;
 		}

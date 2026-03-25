@@ -4809,21 +4809,98 @@ static GtkWidget *parse_layout_spec_node(const gchar **p)
 	return result;
 }
 
-/* Validate that a spec string contains the 3 mandatory panels.
- * Returns TRUE if valid, FALSE otherwise (sets error_msg). */
+/* Recursively collect leaf panel names from a user-facing spec string.
+ * Returns FALSE on parse error (unbalanced parens, empty group). */
+static gboolean collect_spec_names(const gchar **p, GSList **names)
+{
+	spec_skip_ws(p);
+	if (**p == '\0') return FALSE;
+
+	/* h(...) or v(...) node */
+	if (**p == 'h' || **p == 'v' || **p == 'H' || **p == 'V') {
+		const gchar *ahead = *p + 1;
+		spec_skip_ws(&ahead);
+		if (*ahead == '(') {
+			*p = ahead + 1; /* skip past '(' */
+			gboolean had_child = FALSE;
+			while (**p && **p != ')') {
+				spec_skip_ws(p);
+				if (**p == ')') break;
+				if (**p == ',') { (*p)++; continue; }
+				if (!collect_spec_names(p, names)) return FALSE;
+				had_child = TRUE;
+				spec_skip_ws(p);
+				if (**p == ',') (*p)++;
+			}
+			if (**p != ')') return FALSE; /* unbalanced */
+			(*p)++;
+			return had_child;
+		}
+	}
+
+	/* Leaf panel name: read until comma, ')', or '(' */
+	GString *name = g_string_new("");
+	while (**p && **p != ',' && **p != ')' && **p != '(') {
+		g_string_append_c(name, **p);
+		(*p)++;
+	}
+	g_strchomp(name->str);
+	name->len = strlen(name->str);
+	if (name->len == 0) { g_string_free(name, TRUE); return FALSE; }
+	*names = g_slist_prepend(*names, g_string_free(name, FALSE));
+	return TRUE;
+}
+
+/* Validate that a spec string is structurally sound and contains the
+ * 3 mandatory panels exactly once each with no duplicates.
+ * Returns TRUE if valid, FALSE otherwise (sets *error_msg). */
 static gboolean validate_layout_spec(const gchar *spec, gchar **error_msg)
 {
-	gboolean has_sidebar = (strstr(spec, "SideBar") != NULL);
-	gboolean has_editors = (strstr(spec, "Editors") != NULL);
-	gboolean has_msgwin = (strstr(spec, "MessageWindow") != NULL);
+	if (!spec || !*spec) {
+		if (error_msg) *error_msg = g_strdup(_("Empty layout spec"));
+		return FALSE;
+	}
 
-	if (!has_sidebar || !has_editors || !has_msgwin) {
-		GString *msg = g_string_new(_("Layout must include: "));
-		if (!has_sidebar) g_string_append(msg, "SideBar ");
-		if (!has_editors) g_string_append(msg, "Editors ");
-		if (!has_msgwin) g_string_append(msg, "MessageWindow ");
-		if (error_msg) *error_msg = g_string_free(msg, FALSE);
-		else g_string_free(msg, TRUE);
+	GSList *names = NULL;
+	const gchar *ptr = spec;
+	if (!collect_spec_names(&ptr, &names)) {
+		g_slist_free_full(names, g_free);
+		if (error_msg) *error_msg = g_strdup(
+			_("Malformed layout spec (unbalanced parentheses or empty group)"));
+		return FALSE;
+	}
+
+	/* Check for duplicate names */
+	for (GSList *a = names; a; a = a->next) {
+		for (GSList *b = a->next; b; b = b->next) {
+			if (g_str_equal((gchar *)a->data, (gchar *)b->data)) {
+				if (error_msg)
+					*error_msg = g_strdup_printf(
+						_("Duplicate panel '%s' in layout spec"), (gchar *)a->data);
+				g_slist_free_full(names, g_free);
+				return FALSE;
+			}
+		}
+	}
+
+	/* Check that the 3 mandatory panels appear exactly once */
+	const gchar *mandatory[] = {"SideBar", "Editors", "MessageWindow", NULL};
+	GString *missing = NULL;
+	for (int i = 0; mandatory[i]; i++) {
+		gboolean found = FALSE;
+		for (GSList *l = names; l; l = l->next)
+			if (g_str_equal((gchar *)l->data, mandatory[i])) { found = TRUE; break; }
+		if (!found) {
+			if (!missing) missing = g_string_new(_("Layout must include: "));
+			g_string_append(missing, mandatory[i]);
+			g_string_append_c(missing, ' ');
+		}
+	}
+
+	g_slist_free_full(names, g_free);
+	if (missing) {
+		if (error_msg) *error_msg = g_string_free(missing, FALSE);
+		else g_string_free(missing, TRUE);
 		return FALSE;
 	}
 	return TRUE;
@@ -4860,6 +4937,36 @@ gboolean ui_layout_apply_spec(const gchar *spec)
 	GeanyComponent *comps[] = {comp_symbols, comp_documents, comp_status, comp_compiler, comp_messages, comp_scribble};
 	for (int i = 0; i < 6; i++) {
 		if (comps[i]->parent) ui_panel_remove_component(comps[i]->parent, comps[i]);
+	}
+
+	/* Rescue non-built-in components (VTE terminals, plugins) from user panels
+	 * before those panels are destroyed.  Built-in comps were already removed
+	 * above; built-in panel notebooks are ref-held so they survive.  User panel
+	 * notebooks will be destroyed with the layout tree, so we must detach their
+	 * extra components first and re-add them to panel_msgwindow afterwards. */
+	GeanyComponent *builtin_comps[6] = {
+		comp_symbols, comp_documents, comp_status,
+		comp_compiler, comp_messages, comp_scribble
+	};
+	GList *rescued_comps = NULL;
+	for (GList *l = all_panels; l; l = l->next) {
+		GeanyPanel *p = (GeanyPanel *)l->data;
+		if (p == panel_sidebar || p == panel_editors || p == panel_msgwindow)
+			continue;
+		GList *comps_copy = g_list_copy(p->components);
+		for (GList *cl = comps_copy; cl; cl = cl->next) {
+			GeanyComponent *comp = (GeanyComponent *)cl->data;
+			gboolean is_builtin = FALSE;
+			for (int i = 0; i < 6; i++)
+				if (comp == builtin_comps[i]) { is_builtin = TRUE; break; }
+			if (!is_builtin && comp->widget) {
+				g_object_ref(comp->widget);
+				if (comp->tab_label) g_object_ref(comp->tab_label);
+				ui_panel_remove_component(p, comp);
+				rescued_comps = g_list_append(rescued_comps, comp);
+			}
+		}
+		g_list_free(comps_copy);
 	}
 
 	/* Destroy non-mandatory panels */
@@ -4902,6 +5009,16 @@ gboolean ui_layout_apply_spec(const gchar *spec)
 	if (comp_compiler) ui_panel_add_component(panel_msgwindow, comp_compiler);
 	if (comp_messages) ui_panel_add_component(panel_msgwindow, comp_messages);
 	if (comp_scribble) ui_panel_add_component(panel_msgwindow, comp_scribble);
+
+	/* Re-add rescued non-built-in components to the message window panel.
+	 * Drop the extra refs we held during layout teardown. */
+	for (GList *cl = rescued_comps; cl; cl = cl->next) {
+		GeanyComponent *comp = (GeanyComponent *)cl->data;
+		ui_panel_add_component(panel_msgwindow, comp);
+		g_object_unref(comp->widget);
+		if (comp->tab_label) g_object_unref(comp->tab_label);
+	}
+	g_list_free(rescued_comps);
 
 	return TRUE;
 }
@@ -5000,9 +5117,13 @@ void ui_layout_restore(GKeyFile *config) {
 		{comp_scribble, "comp_scribble_panel"},
 	};
 	for(int i=0; i<6; i++) {
+		/* Default panel for each component when no saved placement or panel not found */
+		GeanyPanel *default_panel =
+			(cmap[i].comp == comp_symbols || cmap[i].comp == comp_documents)
+			? panel_sidebar : panel_msgwindow;
 		gchar *pname = g_key_file_get_string(config, PACKAGE, cmap[i].key, NULL);
 		if (pname) {
-			GeanyPanel *target = panel_sidebar;
+			GeanyPanel *target = default_panel;
 			for (GList *pl = all_panels; pl != NULL; pl = pl->next) {
 				GeanyPanel *p = (GeanyPanel *)pl->data;
 				if (p && p->name && g_str_equal(p->name, pname)) { target = p; break; }
@@ -5010,8 +5131,7 @@ void ui_layout_restore(GKeyFile *config) {
 			ui_panel_add_component(target, cmap[i].comp);
 			g_free(pname);
 		} else {
-			if (cmap[i].comp == comp_symbols || cmap[i].comp == comp_documents) ui_panel_add_component(panel_sidebar, cmap[i].comp);
-			else ui_panel_add_component(panel_msgwindow, cmap[i].comp);
+			ui_panel_add_component(default_panel, cmap[i].comp);
 		}
 	}
 	/* Pre-load placements for dynamically-created components (VTE terminals, etc.).

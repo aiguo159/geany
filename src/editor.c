@@ -5309,6 +5309,8 @@ void editor_open_secondary_view(GeanyDocument *doc, GtkNotebook *target_nb)
 	view->sci       = new_sci;
 	view->container = vbox;
 	view->editor    = editor;
+	/* Compute view number before appending: first secondary = 2, second = 3, etc. */
+	gint view_num = g_list_length(editor->secondary_scis) + 2;
 	editor->secondary_scis = g_list_append(editor->secondary_scis, view);
 
 	/* GObject data so document_get_from_notebook_child() returns the doc,
@@ -5318,10 +5320,8 @@ void editor_open_secondary_view(GeanyDocument *doc, GtkNotebook *target_nb)
 	g_object_set_data(G_OBJECT(vbox), "geany_document", doc);
 	g_object_set_data(G_OBJECT(vbox), "geany_secondary_view", view);
 
-	/* Build tab label:  "filename (N)"  + close button.
-	 * N = 2 for the first secondary view, 3 for the second, etc. */
+	/* Build tab label:  "filename (N)"  + close button. */
 	gchar *basename  = g_path_get_basename(DOC_FILENAME(doc));
-	gint   view_num  = g_list_length(editor->secondary_scis) + 1;
 	gchar *tab_title = g_strdup_printf("%s (%d)", basename, view_num);
 	g_free(basename);
 

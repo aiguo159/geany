@@ -114,6 +114,7 @@ static gchar *scribble_text = NULL;
 static gint scribble_pos = -1;
 static GPtrArray *default_session_files = NULL;
 static gint session_notebook_page;
+static gchar *session_current_file = NULL;
 static gint hpan_position;
 static gint vpan_position;
 static const gchar atomic_file_saving_key[] = "use_atomic_file_saving";
@@ -496,6 +497,12 @@ void configuration_save_session_files(GKeyFile *config)
 
 	gint npage = gtk_notebook_get_current_page(GTK_NOTEBOOK(main_widgets.notebook));
 	g_key_file_set_integer(config, "files", "current_page", npage);
+	/* Also save active doc's filename for reliable restore across split panels */
+	GeanyDocument *cur_doc = document_get_current();
+	if (cur_doc && cur_doc->file_name)
+		g_key_file_set_string(config, "files", "current_file", cur_doc->file_name);
+	else
+		g_key_file_remove_key(config, "files", "current_file", NULL);
 
 	/* clear existing entries first as they might not all be overwritten */
 	remove_session_files(config);
@@ -818,6 +825,8 @@ GPtrArray *configuration_load_session_files(GKeyFile *config)
 	GPtrArray *files;
 
 	session_notebook_page = utils_get_setting_integer(config, "files", "current_page", -1);
+	g_free(session_current_file);
+	session_current_file = utils_get_setting_string(config, "files", "current_file", NULL);
 
 	files = g_ptr_array_new();
 	have_session_files = TRUE;
@@ -1437,9 +1446,20 @@ void configuration_open_files(GPtrArray *session_files)
 	if (failure)
 		ui_set_statusbar(TRUE, _("Failed to load one or more session files."));
 	else
-		document_show_tab(session_notebook_page >= 0 ? document_get_from_page(session_notebook_page) : document_get_current());
+	{
+		/* Prefer restoring by saved filename (works across split panels);
+		 * fall back to primary-notebook page index for legacy sessions. */
+		GeanyDocument *restore_doc = NULL;
+		if (session_current_file)
+			restore_doc = document_find_by_filename(session_current_file);
+		if (!restore_doc && session_notebook_page >= 0)
+			restore_doc = document_get_from_page(session_notebook_page);
+		document_show_tab(restore_doc ? restore_doc : document_get_current());
+	}
 
 	session_notebook_page = -1;
+	g_free(session_current_file);
+	session_current_file = NULL;
 	main_status.opening_session_files--;
 }
 
