@@ -47,6 +47,9 @@
 
 #include <string.h>
 #include <stdlib.h>
+#ifdef DEBUG_LAYOUT
+#include <execinfo.h>
+#endif
 #include <time.h>
 
 #include <gdk/gdkkeysyms.h>
@@ -371,6 +374,15 @@ void msgwin_compiler_add_string(gint msg_color, const gchar *msg)
 
 void msgwin_show_hide(gboolean show)
 {
+#ifdef DEBUG_LAYOUT
+	g_warning("TRACE msgwin_show_hide(%s) called from:", show ? "TRUE" : "FALSE");
+	{
+		void *bt[8]; int n = backtrace(bt, 8);
+		char **sym = backtrace_symbols(bt, n);
+		for (int i = 1; i < n && i < 5; i++) g_warning("  %s", sym ? sym[i] : "?");
+		free(sym);
+	}
+#endif
 	ui_prefs.msgwindow_visible = show;
 	ignore_callback = TRUE;
 	gtk_check_menu_item_set_active(
@@ -380,36 +392,55 @@ void msgwin_show_hide(gboolean show)
 	ui_widget_show_hide(main_widgets.message_window_notebook, show);
 	if (show)
 	{
-		/* When msgwin has the size <10px, re-show it with rougly the default
-		 * size. This prevents the situation when the separator is too close
-		 * to the window edge and hard to grab/notice. */
-		GtkPaned *vpaned = GTK_PANED(ui_lookup_widget(main_widgets.window, "vpaned1"));
-		GtkAllocation allocation;
+		/* When the msgwin is collapsed (<10 px), restore it to a usable size.
+		 * Find the paned that directly contains the msgwindow notebook: in the
+		 * multi-panel layout this may differ from "vpaned1" (which is re-hooked
+		 * to the EditorPanel's parent).  Fall back to vpaned1 for the legacy
+		 * 3-panel layout where the msgwindow IS child2 of vpaned1. */
+		GtkWidget *parent_paned = NULL;
+		gboolean msgwin_is_child1 = FALSE;
 
-		if (vpaned) {
-			gtk_widget_get_allocation(GTK_WIDGET(vpaned), &allocation);
-
-			if (interface_prefs.msgwin_orientation == GTK_ORIENTATION_VERTICAL &&
-					allocation.height - gtk_paned_get_position(vpaned) < 10)
-				gtk_paned_set_position(vpaned, allocation.height - 160);
-			else if (interface_prefs.msgwin_orientation == GTK_ORIENTATION_HORIZONTAL &&
-					allocation.width - gtk_paned_get_position(vpaned) < 10)
-				gtk_paned_set_position(vpaned, allocation.width - 300);
+		if (panel_msgwindow && panel_msgwindow->notebook)
+		{
+			GtkWidget *p = gtk_widget_get_parent(panel_msgwindow->notebook);
+			if (p && GTK_IS_PANED(p))
+			{
+				parent_paned = p;
+				msgwin_is_child1 = (gtk_paned_get_child1(GTK_PANED(p)) ==
+				                    panel_msgwindow->notebook);
+			}
 		}
-		
-		/* Migrate components back if they were moved to the sidebar */
-		if (comp_status && comp_status->parent == panel_sidebar) ui_component_move_to_panel(comp_status, panel_msgwindow);
-		if (comp_compiler && comp_compiler->parent == panel_sidebar) ui_component_move_to_panel(comp_compiler, panel_msgwindow);
-		if (comp_messages && comp_messages->parent == panel_sidebar) ui_component_move_to_panel(comp_messages, panel_msgwindow);
-		if (comp_scribble && comp_scribble->parent == panel_sidebar) ui_component_move_to_panel(comp_scribble, panel_msgwindow);
-	}
-	else
-	{
-		/* Migrate components in 2nd sidebar to the main sidebar when closed */
-		if (comp_status && comp_status->parent == panel_msgwindow) ui_component_move_to_panel(comp_status, panel_sidebar);
-		if (comp_compiler && comp_compiler->parent == panel_msgwindow) ui_component_move_to_panel(comp_compiler, panel_sidebar);
-		if (comp_messages && comp_messages->parent == panel_msgwindow) ui_component_move_to_panel(comp_messages, panel_sidebar);
-		if (comp_scribble && comp_scribble->parent == panel_msgwindow) ui_component_move_to_panel(comp_scribble, panel_sidebar);
+		if (!parent_paned)
+			parent_paned = ui_lookup_widget(main_widgets.window, "vpaned1");
+
+		if (parent_paned && GTK_IS_PANED(parent_paned))
+		{
+			GtkAllocation allocation;
+			gtk_widget_get_allocation(parent_paned, &allocation);
+			gboolean is_h = (gtk_orientable_get_orientation(GTK_ORIENTABLE(parent_paned))
+			                 == GTK_ORIENTATION_HORIZONTAL);
+			gint total = is_h ? allocation.width : allocation.height;
+			gint pos   = gtk_paned_get_position(GTK_PANED(parent_paned));
+			gint bump  = is_h ? 300 : 160;
+#ifdef DEBUG_LAYOUT
+			g_warning("TRACE msgwin_show_hide paned: total=%d pos=%d is_h=%d child1=%d",
+				total, pos, is_h, msgwin_is_child1);
+#endif
+			if (total > 1)
+			{
+				if (msgwin_is_child1 && pos < 10) {
+#ifdef DEBUG_LAYOUT
+					g_warning("TRACE msgwin_show_hide: bumping child1 to %d", bump);
+#endif
+					gtk_paned_set_position(GTK_PANED(parent_paned), bump);
+				} else if (!msgwin_is_child1 && total - pos < 10) {
+#ifdef DEBUG_LAYOUT
+					g_warning("TRACE msgwin_show_hide: bumping child2 to %d", total - bump);
+#endif
+					gtk_paned_set_position(GTK_PANED(parent_paned), total - bump);
+				}
+			}
+		}
 	}
 
 	/* set the input focus back to the editor */

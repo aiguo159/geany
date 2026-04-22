@@ -977,6 +977,8 @@ void sci_use_popup(ScintillaObject *sci, gboolean enable)
 GEANY_API_SYMBOL
 gboolean sci_has_selection(ScintillaObject *sci)
 {
+	if (!sci)
+		return FALSE;
 	if (SSM(sci, SCI_GETSELECTIONEND, 0, 0) - SSM(sci, SCI_GETSELECTIONSTART, 0, 0))
 		return TRUE;
 	else

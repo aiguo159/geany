@@ -629,7 +629,8 @@ static void on_notebook1_switch_page_after(GtkNotebook *notebook, gpointer page,
 		handler_id = 0;
 	}
 
-	handle_switch_page(document_get_from_notebook_child(page));
+	handle_switch_page(GTK_IS_BOX((GtkWidget *)page)
+		? document_get_from_notebook_child((GtkWidget *)page) : NULL);
 }
 
 
@@ -2140,12 +2141,19 @@ static void builder_connect_func(GtkBuilder *builder, GObject *object,
 
 
 /* When resized so it's less than 10px from the edge, hide the sidebar/message window */
-static void on_hpaned1_position_notify(GObject *object, GParamSpec *pspec, gpointer data)
+void on_hpaned1_position_notify(GObject *object, GParamSpec *pspec, gpointer data)
 {
-	GtkPaned *hpaned = GTK_PANED(ui_lookup_widget(main_widgets.window, "hpaned1"));
+	/* Suppress during layout switches: the old/new paneds fire spurious position
+	 * changes that would incorrectly hide the sidebar. */
+	if (ui_layout_is_switching()) return;
+
+	GtkWidget *hpaned_widget = ui_lookup_widget(main_widgets.window, "hpaned1");
+	if (!hpaned_widget || !GTK_IS_PANED(hpaned_widget)) return;
+	GtkPaned *hpaned = GTK_PANED(hpaned_widget);
 	GtkAllocation allocation;
 
 	gtk_widget_get_allocation(GTK_WIDGET(hpaned), &allocation);
+	if (allocation.width <= 1) return;  /* not yet allocated */
 
 	if (interface_prefs.sidebar_pos == GTK_POS_LEFT && gtk_paned_get_position(hpaned) < 10)
 	{
@@ -2163,16 +2171,30 @@ static void on_hpaned1_position_notify(GObject *object, GParamSpec *pspec, gpoin
 
 void on_vpaned1_position_notify(GObject *object, GParamSpec *pspec, gpointer data)
 {
-	GtkPaned *vpaned = GTK_PANED(ui_lookup_widget(main_widgets.window, "vpaned1"));
+	/* Suppress during layout switches: the old/new paneds fire spurious position
+	 * changes that would incorrectly hide the message window. */
+	if (ui_layout_is_switching()) return;
+
+	GtkWidget *vpaned_widget = ui_lookup_widget(main_widgets.window, "vpaned1");
+	if (!vpaned_widget || !GTK_IS_PANED(vpaned_widget)) return;
+	GtkPaned *vpaned = GTK_PANED(vpaned_widget);
 	GtkAllocation allocation;
 
 	gtk_widget_get_allocation(GTK_WIDGET(vpaned), &allocation);
 
-	if (interface_prefs.msgwin_orientation == GTK_ORIENTATION_VERTICAL &&
-			allocation.height - gtk_paned_get_position(vpaned) < 10)
-		msgwin_show_hide(FALSE);
-	else if (interface_prefs.msgwin_orientation == GTK_ORIENTATION_HORIZONTAL &&
-			allocation.width - gtk_paned_get_position(vpaned) < 10)
+	/* Use the paned's ACTUAL orientation, not interface_prefs.msgwin_orientation.
+	 * In the multi-panel layout "vpaned1" is re-hooked to an HPANED (EditorPanel's
+	 * parent).  Using msgwin_orientation here would compare a horizontal position
+	 * (e.g. 820) against the paned height (e.g. 600), giving a false collapse. */
+	gboolean is_h = (gtk_orientable_get_orientation(GTK_ORIENTABLE(vpaned)) == GTK_ORIENTATION_HORIZONTAL);
+	gint total = is_h ? allocation.width : allocation.height;
+	if (total <= 1) return;
+
+	gint pos = gtk_paned_get_position(vpaned);
+#ifdef DEBUG_LAYOUT
+	g_warning("TRACE on_vpaned1_position_notify: total=%d pos=%d diff=%d", total, pos, total-pos);
+#endif
+	if (total - pos < 10)
 		msgwin_show_hide(FALSE);
 }
 

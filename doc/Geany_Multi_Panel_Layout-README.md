@@ -51,8 +51,8 @@ Three panels exist from the moment Geany starts and cannot be closed:
 
 Additional panels created by the user are called **user panels**.  Their
 names are derived from the panel they were split from:
-`MessageWindow-1`, `MessageWindow-2`, …  If you split `MessageWindow-1`
-the next panel is still `MessageWindow-2`.
+`MessageWindow-1`, `MessageWindow-2`, …; e.g., when you split `MessageWindow-1`,
+the next panel will be `MessageWindow-2`.
 
 ### Component (widget)
 
@@ -81,7 +81,7 @@ compact text string called a *layout spec* (see §2.4).
 
 ## 2. User Guide
 
-### 2.1 Splitting panels
+### 2.1 Splitting panels {#21-splitting-panels}
 
 Right-click on any notebook tab in any panel.  The context menu contains
 four split items at the bottom:
@@ -128,6 +128,8 @@ choose any predefined or user-created layout.
 The active layout (including user panels and divider positions) is
 persisted automatically in `geany.conf` when Geany exits, and restored
 at startup.
+
+<a id="24-defining-layouts-by-spec"></a>
 
 ### 2.4 Defining layouts by spec
 
@@ -190,6 +192,8 @@ h(SideBar, SideBar-2, Editors, v(MessageWindow, MessageWindow-2))
 h(v(h(SideBar, SideBar-2), SideBar-3), Editors, v(MessageWindow, MessageWindow-2))
 ```
 
+<a id="25-predefined-layouts"></a>
+
 ### 2.5 Predefined layouts
 
 | Name        | Spec                                                                   |
@@ -204,7 +208,11 @@ Predefined layouts cannot be deleted or renamed.
 
 ---
 
+<a id="3-developer-reference"></a>
+
 ## 3. Developer Reference
+
+<a id="31-design-overview"></a>
 
 ### 3.1 Design overview
 
@@ -244,6 +252,8 @@ Key design decisions:
   auto-wrapper (`on_panel_page_added`) creates a `GeanyComponent`, and
   immediately moves it to whatever panel was saved.
 
+<a id="32-data-structures"></a>
+
 ### 3.2 Data structures
 
 ```c
@@ -279,6 +289,8 @@ GeanyComponent *comp_symbols, *comp_documents;          /* sidebar */
 GeanyComponent *comp_status, *comp_compiler,
                *comp_messages, *comp_scribble;          /* msgwindow */
 ```
+
+<a id="33-panel-lifecycle"></a>
 
 ### 3.3 Panel lifecycle
 
@@ -321,6 +333,8 @@ a widget from its container drops the container's reference; without the
 extra ref the widget would be finalised before `gtk_widget_destroy` is
 called, causing a use-after-free.
 
+<a id="34-component-lifecycle"></a>
+
 ### 3.4 Component lifecycle
 
 #### Auto-wrapping (on_panel_page_added)
@@ -350,6 +364,8 @@ untracked pages it:
    new notebook and updates `comp->parent`.
 3. Calls `ui_panel_check_empty(old_panel)` — a no-op for now (panels
    persist when empty; user must close them explicitly).
+
+<a id="35-layout-spec-format"></a>
 
 ### 3.5 Layout spec format
 
@@ -384,6 +400,8 @@ Validation (`validate_layout_spec`) enforces:
 
 > **Double-click to apply:** Double-clicking a layout row in Preferences → Layout
 > applies that layout immediately (equivalent to the Apply button).
+
+<a id="36-save--restore-pipeline"></a>
 
 ### 3.6 Save / restore pipeline
 
@@ -433,6 +451,8 @@ vte_init()
 4. Restores component positions: the 6 built-ins go back to their
    default panels; custom panel placements are re-applied.
 
+<a id="37-editor-tabs-in-custom-panels"></a>
+
 ### 3.7 Editor tabs in custom panels
 
 Editor primary tabs are managed by `notebook.c`, not by the component
@@ -457,6 +477,8 @@ updated on every `switch-page` and `set-focus-child` signal across all
 registered editor notebooks.  `document_get_current()` queries it so
 the symbol list, status bar, and window title always reflect the last
 active editor regardless of which panel it lives in.
+
+<a id="38-key-files-and-symbols"></a>
 
 ### 3.8 Key files and symbols
 

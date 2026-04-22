@@ -1476,6 +1476,76 @@ void configuration_open_default_session(void)
 }
 
 
+/* Clamp paned positions to ensure every panel has at least MIN_PANEL pixels.
+ * Must be called after the window is realized so that allocations are valid. */
+static void clamp_paned_positions(void)
+{
+	static const gint MIN_PANEL = 80;
+	const gchar *names[] = { "hpaned1", "vpaned1" };
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(names); i++)
+	{
+		GtkWidget *pw = ui_lookup_widget(main_widgets.window, names[i]);
+		GtkAllocation alloc;
+		gint total, pos;
+
+		if (!pw || !gtk_widget_get_realized(pw))
+			continue;
+		gtk_widget_get_allocation(pw, &alloc);
+		total = (gtk_orientable_get_orientation(GTK_ORIENTABLE(pw)) == GTK_ORIENTATION_HORIZONTAL)
+		        ? alloc.width : alloc.height;
+		if (total <= 2 * MIN_PANEL)
+			continue;
+		pos = gtk_paned_get_position(GTK_PANED(pw));
+		if (pos < MIN_PANEL || pos > total - MIN_PANEL)
+			gtk_paned_set_position(GTK_PANED(pw), CLAMP(pos, MIN_PANEL, total - MIN_PANEL));
+	}
+}
+
+
+/* "size-allocate" callback: fires after GTK's size-allocate vfunc has run for
+ * the main window and all its children, meaning every child widget (including
+ * nested paneds) has a valid allocation.  This is the earliest moment we can
+ * reliably clamp paned positions and see the true pixel widths/heights.
+ *
+ * "realize" fires too early (before the initial size-allocate) and an idle
+ * callback is unreliable because the X11 configure/map events may not have
+ * been processed yet when the idle runs.
+ *
+ * We disconnect after the first call so we never interfere with later resizes. */
+static void on_main_window_size_allocate_clamp(GtkWidget *widget,
+	GdkRectangle *allocation, gpointer data)
+{
+#ifdef DEBUG_LAYOUT
+	g_warning("TRACE size_allocate_clamp: window=%dx%d", allocation->width, allocation->height);
+#endif
+	/* Disconnect first so we cannot be called recursively if gtk_paned_set_position
+	 * inside clamp_paned_positions() triggers another size-allocate. */
+	g_signal_handlers_disconnect_by_func(widget, on_main_window_size_allocate_clamp, data);
+	/* clamp_paned_positions() is designed for the original Glade hpaned1/vpaned1.
+	 * In the multi-panel layout, "vpaned1" is re-hooked to the EditorPanel's parent
+	 * (which is an HPANED with a large horizontal position).  Clamping that position
+	 * to [80, width-80] would corrupt it when the window is narrower than the saved
+	 * layout.  Only run the clamp for the legacy non-layout mode. */
+	if (!ui_layout_get_active_name())
+		clamp_paned_positions();
+
+	/* Re-sync panel visibility using the values captured at registration time.
+	 * We kept layout_is_switching=TRUE (set in libmain.c before gtk_widget_show)
+	 * to suppress spurious notify::position callbacks during the initial show.
+	 * Now that we have a valid allocation, clear the flag and restore visibility. */
+	gint flags = GPOINTER_TO_INT(data);
+	gboolean saved_msgwin  = (flags & 1) != 0;
+	gboolean saved_sidebar = (flags & 2) != 0;
+	ui_prefs.msgwindow_visible = saved_msgwin;
+	ui_prefs.sidebar_visible   = saved_sidebar;
+	ui_layout_set_switching(FALSE);
+	msgwin_show_hide(saved_msgwin);
+	ui_sidebar_show_hide();
+}
+
+
 /* set some settings which are already read from the config file, but need other things, like the
  * realisation of the main window */
 void configuration_apply_settings(void)
@@ -1493,11 +1563,22 @@ void configuration_apply_settings(void)
 	g_free(scribble_text);
 
 	/* set the position of the hpaned and vpaned */
-	if (prefs.save_winpos)
+	if (prefs.save_winpos && !ui_layout_get_active_name())
 	{
+		/* Only apply old-style positions when the new layout system is not active.
+		 * With active layouts the positions are already embedded in ui_layout_tree
+		 * and restored by ui_layout_restore(); overriding them here would corrupt
+		 * the carefully-saved per-layout positions. */
 		gtk_paned_set_position(GTK_PANED(ui_lookup_widget(main_widgets.window, "hpaned1")), hpan_position);
 		gtk_paned_set_position(GTK_PANED(ui_lookup_widget(main_widgets.window, "vpaned1")), vpan_position);
 	}
+	/* Always clamp on the first size-allocate and re-sync panel visibility.
+	 * Pass the current visibility flags as packed data so the callback can
+	 * restore the correct state even if notify::position callbacks fire and
+	 * corrupt ui_prefs during GTK's initial layout pass. */
+	gint vis_flags = (ui_prefs.msgwindow_visible ? 1 : 0) | (ui_prefs.sidebar_visible ? 2 : 0);
+	g_signal_connect(main_widgets.window, "size-allocate",
+		G_CALLBACK(on_main_window_size_allocate_clamp), GINT_TO_POINTER(vis_flags));
 
 	/* set fullscreen after initial draw so that returning to normal view is the right size.
 	 * fullscreen mode is disabled by default, so act only if it is true */

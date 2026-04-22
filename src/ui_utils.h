@@ -154,6 +154,8 @@ gboolean ui_layout_delete_user(const gchar *name);
 gboolean ui_layout_add_user(const gchar *name, const gchar *spec, gchar **error_msg);
 void ui_layout_switch_to_named(const gchar *name);
 gboolean ui_layout_restore_positions(const gchar *name);
+gboolean ui_layout_is_switching(void);
+void ui_layout_set_switching(gboolean val);
 
 extern GList *all_panels;
 extern GeanyPanel *panel_sidebar;

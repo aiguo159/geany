@@ -91,6 +91,7 @@ static GHashTable *pending_comp_placements = NULL;
  * Internal reserved name for an unsaved (dynamic/split) layout is "unsaved". */
 static gchar *active_layout_name = NULL;
 static gchar *active_layout_spec = NULL;
+static gboolean layout_is_switching = FALSE;  /* suppresses notify::position auto-hide during switch */
 
 /* Per-layout paned-position cache: layout_name → ";"-separated gint string */
 static GHashTable *layout_positions_ht = NULL;
@@ -2607,7 +2608,11 @@ void ui_init_builder(void)
 
 	geany_layout_root = main_hpaned;
 
-	/* Hook up the new paned as "vpaned1" so prefs dialog can still set its orientation */
+	/* Hook up the new paneds so existing code that looks up "hpaned1"/"vpaned1" still works.
+	 * The Glade hpaned1 was destroyed above (it was a child of vpaned1); main_hpaned replaces
+	 * it.  Without this, ui_lookup_widget(..."hpaned1") returns a dangling pointer. */
+	ui_hookup_widget(window1, main_hpaned, "hpaned1");
+	g_signal_connect(main_hpaned, "notify::position", G_CALLBACK(on_hpaned1_position_notify), NULL);
 	ui_hookup_widget(window1, main_vpaned, "vpaned1");
 	g_signal_connect(main_vpaned, "notify::position", G_CALLBACK(on_vpaned1_position_notify), NULL);
 
@@ -3375,12 +3380,36 @@ static void on_panel_change_name(GtkMenuItem *item, gpointer data) {
 	}
 	gchar *new_name = dialogs_show_input(_("Rename Panel"), GTK_WINDOW(main_widgets.window),
 		_("Enter new name for panel:"), panel->name ? panel->name : "");
-	if (new_name && *new_name) {
-		g_free(panel->name);
-		panel->name = new_name;
-	} else {
+	if (!new_name || !*new_name) {
 		g_free(new_name);
+		return;
 	}
+
+	/* Reject reserved names */
+	const gchar *reserved[] = {"SideBar", "Editors", "EditorPanel", "MessageWindow", NULL};
+	for (int i = 0; reserved[i]; i++) {
+		if (g_str_equal(new_name, reserved[i])) {
+			dialogs_show_msgbox(GTK_MESSAGE_WARNING,
+				_("'%s' is a reserved panel name and cannot be used."), new_name);
+			g_free(new_name);
+			return;
+		}
+	}
+
+	/* Reject duplicate names */
+	for (GList *l = all_panels; l; l = l->next) {
+		GeanyPanel *p = (GeanyPanel *)l->data;
+		if (p != panel && p->name && g_str_equal(p->name, new_name)) {
+			dialogs_show_msgbox(GTK_MESSAGE_WARNING,
+				_("A panel named '%s' already exists."), new_name);
+			g_free(new_name);
+			return;
+		}
+	}
+
+	g_free(panel->name);
+	panel->name = new_name;
+	ui_layout_mark_unsaved();
 }
 
 /* Remove panel from the UI hierarchy (collapse its paned parent) and free it.
@@ -3587,7 +3616,9 @@ static void layout_positions_save_current(void)
 }
 
 /* Restore paned positions for the named layout from the HT into the current tree.
- * Returns TRUE if saved positions were found and applied, FALSE if none existed. */
+ * Returns TRUE if saved positions were found and applied, FALSE if none existed.
+ * Returns FALSE if any saved position is <= 0 (corrupted data), so the caller
+ * falls back to set_default_paned_positions(). */
 gboolean ui_layout_restore_positions(const gchar *name)
 {
 	if (!layout_positions_ht || !geany_layout_root || !name) return FALSE;
@@ -3601,22 +3632,56 @@ gboolean ui_layout_restore_positions(const gchar *name)
 		positions[i] = atoi(parts[i]);
 	g_strfreev(parts);
 
+	/* Sanity check: any position < 10 indicates corrupted data (e.g. saved
+	 * during a previous session before the layout-switch position bug was fixed).
+	 * Reject and let the caller use set_default_paned_positions() instead. */
+	for (gint i = 0; i < n; i++) {
+		if (positions[i] < 10) {
+			g_free(positions);
+			return FALSE;
+		}
+	}
+
 	gint idx = 0;
 	restore_paned_positions(geany_layout_root, positions, &idx, n);
 	g_free(positions);
 	return TRUE;
 }
 
+/* Returns TRUE if any paned in the subtree has position < 10 (corrupted data). */
+static gboolean layout_has_bad_positions(GtkWidget *widget)
+{
+	if (!widget || !GTK_IS_PANED(widget)) return FALSE;
+	if (gtk_paned_get_position(GTK_PANED(widget)) < 10) return TRUE;
+	return layout_has_bad_positions(gtk_paned_get_child1(GTK_PANED(widget))) ||
+	       layout_has_bad_positions(gtk_paned_get_child2(GTK_PANED(widget)));
+}
+
+/* Count the number of leaf (non-paned) children in a paned subtree.
+ * Used to divide available space proportionally across all panels. */
+static gint count_paned_leaves(GtkWidget *widget)
+{
+	if (!widget) return 0;
+	if (GTK_IS_PANED(widget))
+		return count_paned_leaves(gtk_paned_get_child1(GTK_PANED(widget))) +
+		       count_paned_leaves(gtk_paned_get_child2(GTK_PANED(widget)));
+	return 1;
+}
+
 /* Set proportional default paned positions when no saved geometry is available.
- * Recursively divides avail_w / avail_h equally for each split level. */
+ * Each paned gets position proportional to the number of leaf panels on each side,
+ * so N panels each get 1/N of the available space regardless of nesting depth. */
 static void set_default_paned_positions(GtkWidget *widget, gint avail_w, gint avail_h)
 {
 	if (!widget || !GTK_IS_PANED(widget)) return;
 	gboolean is_h = GTK_IS_HPANED(widget);
-	gint pos = is_h ? avail_w / 2 : avail_h / 2;
-	gtk_paned_set_position(GTK_PANED(widget), pos);
 	GtkWidget *c1 = gtk_paned_get_child1(GTK_PANED(widget));
 	GtkWidget *c2 = gtk_paned_get_child2(GTK_PANED(widget));
+	gint leaves1 = count_paned_leaves(c1);
+	gint leaves2 = count_paned_leaves(c2);
+	gint total = MAX(leaves1 + leaves2, 1);
+	gint pos = is_h ? (avail_w * leaves1 / total) : (avail_h * leaves1 / total);
+	gtk_paned_set_position(GTK_PANED(widget), pos);
 	if (is_h) {
 		set_default_paned_positions(c1, pos, avail_h);
 		set_default_paned_positions(c2, avail_w - pos, avail_h);
@@ -3625,6 +3690,7 @@ static void set_default_paned_positions(GtkWidget *widget, gint avail_w, gint av
 		set_default_paned_positions(c2, avail_w, avail_h - pos);
 	}
 }
+
 
 /* ======================================================================
  * Spec generation from the current paned tree
@@ -4430,6 +4496,16 @@ GList *ui_layout_get_all_names(void)
 	return result;
 }
 
+gboolean ui_layout_is_switching(void)
+{
+	return layout_is_switching;
+}
+
+void ui_layout_set_switching(gboolean val)
+{
+	layout_is_switching = val;
+}
+
 /* Public API: TRUE if name is a predefined layout */
 gboolean ui_layout_is_predefined(const gchar *name)
 {
@@ -4495,6 +4571,15 @@ void ui_layout_switch_to_named(const gchar *name)
 	/* Save current layout's positions before tearing it down */
 	layout_positions_save_current();
 
+	/* Suppress the paned collapse-detection callbacks (on_vpaned1_position_notify /
+	 * on_hpaned1_position_notify) for the entire duration of the switch.  They fire
+	 * both during teardown (old paneds losing children) and during position restore
+	 * (new unallocated paneds getting their initial positions), and incorrectly hide
+	 * the message window / sidebar. */
+	gboolean saved_msgwindow_visible = ui_prefs.msgwindow_visible;
+	gboolean saved_sidebar_visible   = ui_prefs.sidebar_visible;
+	layout_is_switching = TRUE;
+
 	if (ui_layout_apply_spec(spec)) {
 		g_free(active_layout_name);
 		active_layout_name = g_strdup(name);
@@ -4510,6 +4595,15 @@ void ui_layout_switch_to_named(const gchar *name)
 			set_default_paned_positions(geany_layout_root, w, h);
 		}
 	}
+
+	layout_is_switching = FALSE;
+
+	/* Re-apply panel visibility now that the flag is clear.
+	 * gtk_widget_show_all() in ui_layout_apply_spec shows everything; for the
+	 * msgwindow this is correct only when it was already visible. */
+	msgwin_show_hide(saved_msgwindow_visible);
+	ui_prefs.sidebar_visible = saved_sidebar_visible;
+	ui_sidebar_show_hide();
 }
 
 /* Get the spec for a layout by name (checks predefined first, then user) */
@@ -4822,19 +4916,20 @@ static gboolean collect_spec_names(const gchar **p, GSList **names)
 		spec_skip_ws(&ahead);
 		if (*ahead == '(') {
 			*p = ahead + 1; /* skip past '(' */
-			gboolean had_child = FALSE;
+			gint child_count = 0;
 			while (**p && **p != ')') {
 				spec_skip_ws(p);
 				if (**p == ')') break;
 				if (**p == ',') { (*p)++; continue; }
 				if (!collect_spec_names(p, names)) return FALSE;
-				had_child = TRUE;
+				child_count++;
 				spec_skip_ws(p);
 				if (**p == ',') (*p)++;
 			}
 			if (**p != ')') return FALSE; /* unbalanced */
 			(*p)++;
-			return had_child;
+			/* h()/v() requires at least 2 children */
+			return child_count >= 2;
 		}
 	}
 
@@ -4948,7 +5043,9 @@ gboolean ui_layout_apply_spec(const gchar *spec)
 		comp_symbols, comp_documents, comp_status,
 		comp_compiler, comp_messages, comp_scribble
 	};
-	GList *rescued_comps = NULL;
+	/* Pairs of (GeanyComponent *, gchar *saved_panel_name) for rescued comps */
+	GList *rescued_comps = NULL;   /* GeanyComponent * */
+	GList *rescued_names = NULL;   /* gchar * (original panel name, owned) */
 	for (GList *l = all_panels; l; l = l->next) {
 		GeanyPanel *p = (GeanyPanel *)l->data;
 		if (p == panel_sidebar || p == panel_editors || p == panel_msgwindow)
@@ -4962,6 +5059,7 @@ gboolean ui_layout_apply_spec(const gchar *spec)
 			if (!is_builtin && comp->widget) {
 				g_object_ref(comp->widget);
 				if (comp->tab_label) g_object_ref(comp->tab_label);
+				rescued_names = g_list_append(rescued_names, g_strdup(p->name));
 				ui_panel_remove_component(p, comp);
 				rescued_comps = g_list_append(rescued_comps, comp);
 			}
@@ -4969,12 +5067,30 @@ gboolean ui_layout_apply_spec(const gchar *spec)
 		g_list_free(comps_copy);
 	}
 
-	/* Destroy non-mandatory panels */
+	/* Destroy non-mandatory panels.  For editor panels (split views), rescue their
+	 * editor tabs into the primary panel first — otherwise the sci widgets are
+	 * destroyed with the layout root and leave dangling primary_sci pointers. */
 	GList *l = all_panels;
 	while (l) {
 		GeanyPanel *p = (GeanyPanel *)l->data;
 		GList *next = l->next;
 		if (p != panel_sidebar && p != panel_editors && p != panel_msgwindow) {
+			if (p->is_editor_panel && p->notebook && panel_editors) {
+				/* Close secondary views first, then move primary editor tabs */
+				GtkNotebook *src = GTK_NOTEBOOK(p->notebook);
+				GtkNotebook *dst = GTK_NOTEBOOK(panel_editors->notebook);
+				gint i = 0;
+				while (i < gtk_notebook_get_n_pages(src)) {
+					GtkWidget *page = gtk_notebook_get_nth_page(src, i);
+					if (page && g_object_get_data(G_OBJECT(page), "geany_secondary_view")) {
+						gtk_notebook_remove_page(src, i);
+						/* don't advance i — pages shifted down */
+					} else {
+						notebook_move_editor_tab(src, i, dst, -1);
+						/* don't advance i — pages shifted down */
+					}
+				}
+			}
 			ui_panel_free(p);
 		}
 		l = next;
@@ -4997,6 +5113,30 @@ gboolean ui_layout_apply_spec(const gchar *spec)
 		gtk_widget_show_all(geany_layout_root);
 	}
 
+	/* The old layout root (and its paneds) was destroyed above, disconnecting the
+	 * notify::position callbacks.  Re-hookup "hpaned1"/"vpaned1" to the new paneds
+	 * so that sidebar/msgwindow auto-hide on collapse still works. */
+	if (main_widgets.window)
+	{
+		GtkWidget *sidebar_parent = (panel_sidebar && panel_sidebar->notebook)
+			? gtk_widget_get_parent(panel_sidebar->notebook) : NULL;
+		if (sidebar_parent && GTK_IS_PANED(sidebar_parent))
+		{
+			ui_hookup_widget(main_widgets.window, sidebar_parent, "hpaned1");
+			g_signal_connect(sidebar_parent, "notify::position",
+				G_CALLBACK(on_hpaned1_position_notify), NULL);
+		}
+
+		GtkWidget *editors_parent = (panel_editors && panel_editors->notebook)
+			? gtk_widget_get_parent(panel_editors->notebook) : NULL;
+		if (editors_parent && GTK_IS_PANED(editors_parent))
+		{
+			ui_hookup_widget(main_widgets.window, editors_parent, "vpaned1");
+			g_signal_connect(editors_parent, "notify::position",
+				G_CALLBACK(on_vpaned1_position_notify), NULL);
+		}
+	}
+
 	/* Unref mandatory panel notebooks */
 	if (panel_sidebar && panel_sidebar->notebook) g_object_unref(panel_sidebar->notebook);
 	if (panel_editors && panel_editors->notebook) g_object_unref(panel_editors->notebook);
@@ -5010,15 +5150,29 @@ gboolean ui_layout_apply_spec(const gchar *spec)
 	if (comp_messages) ui_panel_add_component(panel_msgwindow, comp_messages);
 	if (comp_scribble) ui_panel_add_component(panel_msgwindow, comp_scribble);
 
-	/* Re-add rescued non-built-in components to the message window panel.
-	 * Drop the extra refs we held during layout teardown. */
-	for (GList *cl = rescued_comps; cl; cl = cl->next) {
+	/* Re-add rescued non-built-in components.  Try to honour the panel they
+	 * came from (it may exist in the new layout under the same name); fall
+	 * back to panel_msgwindow if the panel was not recreated. */
+	GList *cn = rescued_names;
+	for (GList *cl = rescued_comps; cl; cl = cl->next, cn = cn->next) {
 		GeanyComponent *comp = (GeanyComponent *)cl->data;
-		ui_panel_add_component(panel_msgwindow, comp);
+		const gchar *saved_name = cn ? (const gchar *)cn->data : NULL;
+		GeanyPanel *target = panel_msgwindow;
+		if (saved_name) {
+			for (GList *pl = all_panels; pl; pl = pl->next) {
+				GeanyPanel *candidate = (GeanyPanel *)pl->data;
+				if (candidate->name && g_str_equal(candidate->name, saved_name)) {
+					target = candidate;
+					break;
+				}
+			}
+		}
+		ui_panel_add_component(target, comp);
 		g_object_unref(comp->widget);
 		if (comp->tab_label) g_object_unref(comp->tab_label);
 	}
 	g_list_free(rescued_comps);
+	g_list_free_full(rescued_names, g_free);
 
 	return TRUE;
 }
@@ -5059,6 +5213,13 @@ void ui_layout_save(GKeyFile *config) {
 void ui_layout_restore(GKeyFile *config) {
 	gchar *tree = g_key_file_get_string(config, PACKAGE, "ui_layout_tree", NULL);
 	if (!tree || !*tree || !geany_layout_root) { g_free(tree); return; }
+
+	/* Suppress paned collapse-detection callbacks while rebuilding the layout.
+	 * The Glade paneds' notify::position fires during teardown and would
+	 * incorrectly hide the message window / sidebar. */
+	gboolean saved_msgwindow_visible = ui_prefs.msgwindow_visible;
+	gboolean saved_sidebar_visible   = ui_prefs.sidebar_visible;
+	layout_is_switching = TRUE;
 
 	if (panel_sidebar && panel_sidebar->notebook) g_object_ref(panel_sidebar->notebook);
 	if (panel_editors && panel_editors->notebook) g_object_ref(panel_editors->notebook);
@@ -5102,6 +5263,29 @@ void ui_layout_restore(GKeyFile *config) {
 		gtk_box_pack_start(GTK_BOX(parent), geany_layout_root, TRUE, TRUE, 0);
 		gtk_box_reorder_child(GTK_BOX(parent), geany_layout_root, 1);
 		gtk_widget_show_all(geany_layout_root);
+	}
+
+	/* Re-hookup "hpaned1"/"vpaned1" so lookups and clamp_paned_positions() work
+	 * correctly with the newly-built paned tree. */
+	if (main_widgets.window)
+	{
+		GtkWidget *sidebar_parent = (panel_sidebar && panel_sidebar->notebook)
+			? gtk_widget_get_parent(panel_sidebar->notebook) : NULL;
+		if (sidebar_parent && GTK_IS_PANED(sidebar_parent))
+		{
+			ui_hookup_widget(main_widgets.window, sidebar_parent, "hpaned1");
+			g_signal_connect(sidebar_parent, "notify::position",
+				G_CALLBACK(on_hpaned1_position_notify), NULL);
+		}
+
+		GtkWidget *editors_parent = (panel_editors && panel_editors->notebook)
+			? gtk_widget_get_parent(panel_editors->notebook) : NULL;
+		if (editors_parent && GTK_IS_PANED(editors_parent))
+		{
+			ui_hookup_widget(main_widgets.window, editors_parent, "vpaned1");
+			g_signal_connect(editors_parent, "notify::position",
+				G_CALLBACK(on_vpaned1_position_notify), NULL);
+		}
 	}
 
 	if (panel_sidebar && panel_sidebar->notebook) g_object_unref(panel_sidebar->notebook);
@@ -5158,6 +5342,20 @@ void ui_layout_restore(GKeyFile *config) {
 			g_strfreev(keys);
 		}
 	}
+
+	/* Sanity-check the restored paned positions.  If the serialized tree was saved
+	 * while a position-corruption bug was active (any paned at 0), fall back to
+	 * proportional defaults using the saved window geometry. */
+	if (geany_layout_root && layout_has_bad_positions(geany_layout_root)) {
+		gint w = (ui_prefs.geometry[2] > 0) ? ui_prefs.geometry[2] : 800;
+		gint h = (ui_prefs.geometry[3] > 0) ? ui_prefs.geometry[3] : 600;
+		set_default_paned_positions(geany_layout_root, w, h);
+	}
+
+	layout_is_switching = FALSE;
+	/* Restore saved visibility flags — teardown may have fired spurious callbacks. */
+	ui_prefs.msgwindow_visible = saved_msgwindow_visible;
+	ui_prefs.sidebar_visible   = saved_sidebar_visible;
 
 	g_free(tree);
 }

@@ -184,6 +184,12 @@ enum
 	TARGET_TEXT_PLAIN
 };
 
+/* Set to TRUE by vte_close() so that vte_start / vte_start_idle become
+ * no-ops during shutdown.  This prevents the recursive crash where VTE's
+ * own dispose emits "child-exited", which calls vte_start, which spawns a
+ * new shell, which immediately exits, which emits "child-exited" again… */
+static gboolean vte_closing = FALSE;
+
 static const GtkTargetEntry dnd_targets[] =
 {
   { (gchar *) "UTF8_STRING", 0, TARGET_UTF8_STRING },
@@ -381,6 +387,8 @@ static void on_vte_realize(GtkWidget *widget, G_GNUC_UNUSED gpointer user_data)
 
 static gboolean vte_start_idle(gpointer user_data)
 {
+	if (vte_closing)
+		return FALSE;
 	VteTerminalTab *tab = user_data;
 	vte_start(tab->vte);
 	return FALSE;
@@ -402,6 +410,8 @@ static void on_msgwin_switch_page_vte(G_GNUC_UNUSED GtkNotebook *notebook, GtkWi
 									  G_GNUC_UNUSED gpointer user_data)
 {
 	guint i;
+	if (vte_closing || !vte_terminals)
+		return;
 	for (i = 0; i < vte_terminals->len; i++)
 	{
 		VteTerminalTab *tab = g_ptr_array_index(vte_terminals, i);
@@ -419,6 +429,8 @@ static void on_msgwin_switch_page_vte(G_GNUC_UNUSED GtkNotebook *notebook, GtkWi
 static VteTerminalTab *vte_tab_from_widget(GtkWidget *vte_widget)
 {
 	guint i;
+	if (!vte_terminals)
+		return NULL;
 	for (i = 0; i < vte_terminals->len; i++)
 	{
 		VteTerminalTab *tab = g_ptr_array_index(vte_terminals, i);
@@ -456,9 +468,11 @@ static void vte_close_tab(VteTerminalTab *tab)
 
 	g_ptr_array_remove(vte_terminals, tab);
 
-	/* removing the page destroys hbox, scrollbar, vte, and label */
+	/* removing the page destroys hbox, scrollbar, and vte; the label survives
+	 * because we hold our own reference acquired in vte_create_terminal */
 	gtk_notebook_remove_page(GTK_NOTEBOOK(msgwindow.notebook), page_num);
 
+	g_object_unref(tab->label);
 	gtk_widget_destroy(tab->menu);
 	g_object_unref(tab->menu);
 	g_free(tab);
@@ -554,6 +568,9 @@ static VteTerminalTab *vte_create_terminal(void)
 
 	tab->label = gtk_label_new(label_text);
 	g_free(label_text);
+	/* Keep our own reference so the label is not destroyed if the notebook
+	 * releases it (e.g. during page reorders triggered by older configs). */
+	g_object_ref_sink(tab->label);
 
 	/* Connect before show_all so the callback fires even when the notebook is
 	 * already visible (i.e. for every terminal added after the first). */
@@ -584,8 +601,35 @@ static VteTerminalTab *vte_create_terminal(void)
 }
 
 
+/* Context for the tree-walk that blocks "child-exited" on any VteTerminal
+ * that survived vte_close()'s per-tab loop (e.g. plugin-owned terminals). */
+typedef struct {
+	GType vte_type;
+	guint sig_id;
+} BlockVteData;
+
+static void block_vte_child_exited_cb(GtkWidget *widget, gpointer data)
+{
+	BlockVteData *d = data;
+	if (G_TYPE_CHECK_INSTANCE_TYPE(widget, d->vte_type))
+		g_signal_handlers_block_matched(widget, G_SIGNAL_MATCH_ID,
+		                                d->sig_id, 0, NULL, NULL, NULL);
+	if (GTK_IS_CONTAINER(widget))
+		gtk_container_forall(GTK_CONTAINER(widget), block_vte_child_exited_cb, d);
+}
+
+
 void vte_close(void)
 {
+	/* Signal vte_start / vte_start_idle to become no-ops immediately so that
+	 * VTE's own "child-exited" emission during widget disposal cannot re-enter
+	 * the spawn path and cause a recursive crash. */
+	vte_closing = TRUE;
+
+	/* Look up the signal ID once; we need it both for per-tab blocking below
+	 * and for the whole-tree sweep afterwards. */
+	guint sig_id = g_signal_lookup("child-exited", vf->vte_terminal_get_type());
+
 	/* free all terminal tabs before unloading the vte module;
 	 * this prevents a segfault on X close when the message window is hidden */
 	if (vte_terminals)
@@ -595,11 +639,27 @@ void vte_close(void)
 		{
 			VteTerminalTab *tab = g_ptr_array_index(vte_terminals, i);
 			g_signal_handlers_disconnect_by_func(tab->vte, G_CALLBACK(vte_start), NULL);
+			/* Block ALL remaining "child-exited" instance handlers (e.g. from plugins)
+			 * BEFORE destroying the widget.  gtk_widget_destroy(tab->hbox) below will
+			 * trigger vte_terminal_dispose() → emit_child_exited(); blocking here
+			 * prevents any plugin handler from being called. */
+			if (sig_id)
+				g_signal_handlers_block_matched(tab->vte, G_SIGNAL_MATCH_ID,
+				                                sig_id, 0, NULL, NULL, NULL);
 			if (tab->pid > 0)
 				kill(tab->pid, SIGINT);
 			if (tab->label_update_source > 0)
 				g_source_remove(tab->label_update_source);
-			gtk_widget_destroy(tab->vte);
+			/* Destroy the hbox (container for vte + scrollbar) explicitly.
+			 * gtk_widget_destroy() triggers gtk_widget_dispose() on the hbox,
+			 * which calls gtk_container_remove(notebook, hbox) to unparent it,
+			 * then destroys its children.  This guarantees the VTE is gone from
+			 * the widget tree before gtk_widget_destroy(main_widgets.window) is
+			 * called later, so vte_terminal_dispose() cannot fire a second time
+			 * with plugin handlers in an invalid state. */
+			if (GTK_IS_WIDGET(tab->hbox))
+				gtk_widget_destroy(tab->hbox);
+			g_object_unref(tab->label);
 			gtk_widget_destroy(tab->menu);
 			g_object_unref(tab->menu);
 			g_free(tab);
@@ -607,6 +667,20 @@ void vte_close(void)
 		g_ptr_array_free(vte_terminals, TRUE);
 		vte_terminals = NULL;
 	}
+
+	/* Sweep the entire main-window widget tree and block "child-exited" on
+	 * any VteTerminal instance that is NOT managed by vte_terminals — most
+	 * notably plugin-owned terminals (e.g. the Scope plugin's GDB console).
+	 * plugins_finalize() runs right after vte_close() returns; if we skip
+	 * this sweep, plugin signal handlers on those widgets become dangling
+	 * pointers by the time gtk_widget_destroy(main_widgets.window) fires
+	 * vte_terminal_dispose() → emit_child_exited(). */
+	if (sig_id && main_widgets.window)
+	{
+		BlockVteData d = { vf->vte_terminal_get_type(), sig_id };
+		block_vte_child_exited_cb(main_widgets.window, &d);
+	}
+
 	vte_config.vte  = NULL;
 	vte_config.menu = NULL;
 	g_free(vte_config.shell);
@@ -695,6 +769,8 @@ static void vte_commit_cb(VteTerminal *vte, gchar *arg1, guint arg2, gpointer us
 
 static void vte_start(GtkWidget *widget)
 {
+	if (vte_closing)
+		return;
 	VteTerminalTab *tab = vte_tab_from_widget(widget);
 	/* split the shell command line, so arguments will work too */
 	gchar **argv = g_strsplit(vte_config.shell, " ", -1);
@@ -1240,6 +1316,8 @@ void vte_send_selection_to_vte(void)
 	GeanyDocument *doc;
 	gchar *text;
 	gsize len;
+
+	if (!vte_config.vte) return;
 
 	doc = document_get_current();
 	g_return_if_fail(doc != NULL);

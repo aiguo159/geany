@@ -172,7 +172,8 @@ static void on_editor_notebook_set_focus_child(GtkContainer *container,
 	focused_editor_nb = nb;
 
 	/* Trigger the full UI update (symbols, statusbar, window title, etc.)
-	 * for the newly active document. */
+	 * for the newly active document.  Skip non-GtkBox pages (components/plugins). */
+	if (!GTK_IS_BOX(child)) return;
 	GeanyDocument *doc = document_get_from_notebook_child(child);
 	if (doc)
 	{
@@ -189,8 +190,11 @@ gboolean notebook_has_editor_tabs(GtkNotebook *nb)
 	for (gint i = 0; i < n; i++)
 	{
 		GtkWidget *page = gtk_notebook_get_nth_page(nb, i);
+		/* Non-GtkBox pages (e.g. VTE hbox is GtkBox, but component or plugin
+		 * widgets may not be) are never editor tabs — skip them silently. */
+		if (!page || !GTK_IS_BOX(page)) continue;
 		/* Skip secondary views — only count primary editor tabs */
-		if (page && document_get_from_notebook_child(page)
+		if (document_get_from_notebook_child(page)
 			&& !g_object_get_data(G_OBJECT(page), "geany_secondary_view"))
 			return TRUE;
 	}
@@ -301,8 +305,10 @@ static void on_notebook_switch_page(GtkNotebook *notebook,
 	if (!mru_docs)
 		return; /* notebook_init() hasn't run yet */
 
-	/* Use the page widget directly so this works for any editor notebook */
-	new = page ? document_get_from_notebook_child((GtkWidget *)page) : NULL;
+	/* Use the page widget directly so this works for any editor notebook.
+	 * Non-GtkBox pages (plugins or components in a mixed panel) aren't editor tabs. */
+	new = (page && GTK_IS_BOX((GtkWidget *)page))
+	    ? document_get_from_notebook_child((GtkWidget *)page) : NULL;
 
 	/* Don't add secondary view page switches to MRU — they're views, not documents */
 	if (page && g_object_get_data(G_OBJECT(page), "geany_secondary_view"))
@@ -705,7 +711,8 @@ static void on_close_documents_right_activate(GtkMenuItem *menuitem, GeanyDocume
 	for (gint i = doc_page + 1; i < gtk_notebook_get_n_pages(nb); )
 	{
 		GtkWidget *page_widget = gtk_notebook_get_nth_page(nb, i);
-		GeanyDocument *page_doc = page_widget ? document_get_from_notebook_child(page_widget) : NULL;
+		GeanyDocument *page_doc = (page_widget && GTK_IS_BOX(page_widget))
+			? document_get_from_notebook_child(page_widget) : NULL;
 		if (!page_doc || !document_close(page_doc))
 			i++; /* only increment if tab wasn't closed */
 	}

@@ -194,6 +194,7 @@ void on_send_selection_to_vte1_activate(GtkMenuItem *menuitem, gpointer user_dat
 void on_plugin_preferences1_activate(GtkMenuItem *menuitem, gpointer user_data);
 
 void on_vpaned1_position_notify(GObject *object, GParamSpec *pspec, gpointer data);
+void on_hpaned1_position_notify(GObject *object, GParamSpec *pspec, gpointer data);
 
 /* Connect/disconnect the switch-page-after signal for secondary editor notebooks.
  * The primary notebook is connected via Glade; these are for additional notebooks. */

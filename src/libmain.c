@@ -151,14 +151,39 @@ static GOptionEntry entries[] =
 static void setup_window_position(void)
 {
 	/* interprets the saved window geometry */
-	if (prefs.save_wingeom)
+	/* When a multi-panel layout is active, the serialized paned positions in
+	 * ui_layout_tree are absolute pixel values that were measured against the
+	 * saved window size.  If we don't restore that size, GTK clamps the positions
+	 * to fit the smaller default window, collapsing panels on startup.
+	 * Therefore, restore size whenever geometry was saved (save_winpos saves it
+	 * too) and a named layout is in use, even if save_wingeom is disabled. */
+	gboolean restore_size = prefs.save_wingeom ||
+	                        (prefs.save_winpos && ui_layout_get_active_name() != NULL);
+	if (restore_size)
 	{
 		if (ui_prefs.geometry[2] != -1 && ui_prefs.geometry[3] != -1)
 		{
+#ifdef DEBUG_LAYOUT
+			g_warning("TRACE setup_window_position: default_size=%dx%d (wingeom=%d winpos=%d layout=%s)",
+				ui_prefs.geometry[2], ui_prefs.geometry[3],
+				prefs.save_wingeom, prefs.save_winpos,
+				ui_layout_get_active_name() ? ui_layout_get_active_name() : "none");
+#endif
 			gtk_window_set_default_size(GTK_WINDOW(main_widgets.window),
 				ui_prefs.geometry[2], ui_prefs.geometry[3]);
 		}
+#ifdef DEBUG_LAYOUT
+		else
+			g_warning("TRACE setup_window_position: geometry invalid (%d,%d)",
+				ui_prefs.geometry[2], ui_prefs.geometry[3]);
+#endif
 	}
+#ifdef DEBUG_LAYOUT
+	else
+		g_warning("TRACE setup_window_position: size not restored (wingeom=%d winpos=%d layout=%s)",
+			prefs.save_wingeom, prefs.save_winpos,
+			ui_layout_get_active_name() ? ui_layout_get_active_name() : "none");
+#endif
 
 	if (prefs.save_winpos)
 	{
@@ -1248,6 +1273,14 @@ gint main_lib(gint argc, gchar **argv)
 
 	/* finally show the window */
 	document_grab_focus(doc);
+	/* Suppress notify::position callbacks fired synchronously during gtk_widget_show().
+	 * GTK processes pending layout/allocation immediately when showing a realized
+	 * window, which fires on_hpaned1/vpaned1_position_notify with invalid allocations.
+	 * Those callbacks would corrupt ui_prefs.msgwindow_visible / sidebar_visible
+	 * before configuration_apply_settings() can capture the correct saved values.
+	 * The flag is cleared in on_main_window_size_allocate_clamp() after visibility
+	 * is correctly restored from the saved config. */
+	ui_layout_set_switching(TRUE);
 	gtk_widget_show(main_widgets.window);
 	main_status.main_window_realized = TRUE;
 
@@ -1308,6 +1341,16 @@ static gboolean do_main_quit(void)
 	socket_finalize();
 #endif
 
+#ifdef HAVE_VTE
+	/* Close VTE terminals BEFORE finalising plugins: some plugins (e.g. scope)
+	 * connect to the VTE "child-exited" signal.  If we unload plugins first
+	 * their signal handlers become dangling pointers; when the VTE widget is
+	 * later disposed (by gtk_widget_destroy below) the callbacks crash. */
+	if (vte_info.have_vte) vte_close();
+	g_free(vte_info.lib_vte);
+	g_free(vte_info.dir);
+#endif
+
 #ifdef HAVE_PLUGINS
 	plugins_finalize();
 #endif
@@ -1366,11 +1409,6 @@ static gboolean do_main_quit(void)
 	if (ui_widgets.prefs_dialog && GTK_IS_WIDGET(ui_widgets.prefs_dialog)) gtk_widget_destroy(ui_widgets.prefs_dialog);
 	if (ui_widgets.open_fontsel && GTK_IS_WIDGET(ui_widgets.open_fontsel)) gtk_widget_destroy(ui_widgets.open_fontsel);
 	if (ui_widgets.open_colorsel && GTK_IS_WIDGET(ui_widgets.open_colorsel)) gtk_widget_destroy(ui_widgets.open_colorsel);
-#ifdef HAVE_VTE
-	if (vte_info.have_vte) vte_close();
-	g_free(vte_info.lib_vte);
-	g_free(vte_info.dir);
-#endif
 	gtk_widget_destroy(main_widgets.window);
 
 	/* destroy popup menus */

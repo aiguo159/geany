@@ -320,7 +320,7 @@ GeanyDocument *document_get_from_page(guint page_num)
 
 	parent = gtk_notebook_get_nth_page(GTK_NOTEBOOK(main_widgets.notebook), page_num);
 
-	return document_get_from_notebook_child(parent);
+	return (parent && GTK_IS_BOX(parent)) ? document_get_from_notebook_child(parent) : NULL;
 }
 
 
@@ -332,15 +332,31 @@ GeanyDocument *document_get_from_page(guint page_num)
 GEANY_API_SYMBOL
 GeanyDocument *document_get_current(void)
 {
-	/* Query the focused editor notebook to support multi-panel editor splits */
+	/* Query the focused editor notebook to support multi-panel editor splits.
+	 * If the focused notebook's current page is not a document (e.g. a VTE
+	 * terminal moved into an editor panel), fall back to main_widgets.notebook. */
 	GtkNotebook *nb = notebook_get_focused_editor();
 	gint cur_page = gtk_notebook_get_current_page(nb);
+	if (cur_page != -1)
+	{
+		GtkWidget *page_widget = gtk_notebook_get_nth_page(nb, cur_page);
+		if (page_widget && GTK_IS_BOX(page_widget))
+		{
+			GeanyDocument *doc = document_get_from_notebook_child(page_widget);
+			if (doc)
+				return doc;
+		}
+	}
 
+	/* Fallback: the focused notebook's current page is not a document.
+	 * Use main_widgets.notebook (the primary editor panel). */
+	nb = GTK_NOTEBOOK(main_widgets.notebook);
+	cur_page = gtk_notebook_get_current_page(nb);
 	if (cur_page == -1)
 		return NULL;
-
 	GtkWidget *page_widget = gtk_notebook_get_nth_page(nb, cur_page);
-	return page_widget ? document_get_from_notebook_child(page_widget) : NULL;
+	return (page_widget && GTK_IS_BOX(page_widget))
+		? document_get_from_notebook_child(page_widget) : NULL;
 }
 
 
@@ -585,8 +601,12 @@ static GeanyDocument *document_create(const gchar *utf8_filename)
 	if (cur_pages == 1)
 	{
 		doc = document_get_current();
-		/* remove the empty document first */
-		if (doc != NULL && doc->file_name == NULL && ! doc->changed)
+		/* remove the empty document first, but only when it lives in the primary
+		 * editor notebook.  In split-editor mode the focused panel may be a
+		 * secondary notebook; removing the untitled placeholder from there before
+		 * the new document is fully created causes a sci widget lifecycle crash. */
+		if (doc != NULL && doc->file_name == NULL && ! doc->changed
+			&& notebook_find_for_doc(doc) == GTK_NOTEBOOK(main_widgets.notebook))
 			/* prevent immediately opening another new doc with
 			 * new_document_after_close pref */
 			remove_page_for_doc(doc);
