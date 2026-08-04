@@ -99,6 +99,7 @@ static void geany_wrap_label_set_wrap_width(GtkWidget *widget, gint width)
 {
 	GeanyWrapLabel *self = GEANY_WRAP_LABEL(widget);
 	PangoLayout *layout;
+	gint old_wrap_height;
 
 	if (width <= 0)
 		return;
@@ -109,11 +110,12 @@ static void geany_wrap_label_set_wrap_width(GtkWidget *widget, gint width)
 	* We may need to reset the wrap width, so do this regardless of whether
 	* or not we've changed the width.
 	*/
+	old_wrap_height = self->priv->wrap_height;
 	pango_layout_set_width(layout, width * PANGO_SCALE);
 	pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
 	pango_layout_get_pixel_size(layout, NULL, &self->priv->wrap_height);
 
-	if (self->priv->wrap_width != width)
+	if (self->priv->wrap_width != width || self->priv->wrap_height != old_wrap_height)
 	{
 		self->priv->wrap_width = width;
 		gtk_widget_queue_resize(widget);
@@ -163,10 +165,29 @@ static void geany_wrap_label_get_preferred_width_for_height (GtkWidget *widget,
 }
 
 
+/* Height of the label text laid out without any wrapping (i.e. only explicit
+ * line breaks).  Used as the minimum height: reporting the fully wrapped
+ * height as a hard minimum inflates the toplevel's minimum-size hint (it is
+ * evaluated at the window's minimum width, where the text wraps into a tall
+ * narrow column), which makes the WM grow the main window whenever such a
+ * label is added, e.g. with the file-changed-on-disk info bar. */
+static gint geany_wrap_label_unwrapped_height(GtkWidget *widget)
+{
+	PangoLayout *layout = gtk_label_get_layout(GTK_LABEL(widget));
+	gint height;
+
+	pango_layout_set_width(layout, -1);
+	pango_layout_get_pixel_size(layout, NULL, &height);
+
+	return height;
+}
+
+
 static void geany_wrap_label_get_preferred_height (GtkWidget *widget,
 		gint *minimal_height, gint *natural_height)
 {
-	*minimal_height = *natural_height = GEANY_WRAP_LABEL(widget)->priv->wrap_height;
+	*natural_height = GEANY_WRAP_LABEL(widget)->priv->wrap_height;
+	*minimal_height = MIN(geany_wrap_label_unwrapped_height(widget), *natural_height);
 }
 
 
@@ -174,12 +195,13 @@ static void geany_wrap_label_get_preferred_height_for_width (GtkWidget *widget,
 		gint width, gint *minimal_height, gint *natural_height)
 {
 	PangoLayout *layout = gtk_label_get_layout(GTK_LABEL(widget));
+	gint min_height = geany_wrap_label_unwrapped_height(widget);
 
 	pango_layout_set_width(layout, width * PANGO_SCALE);
 	pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
 	pango_layout_get_pixel_size(layout, NULL, natural_height);
 
-	*minimal_height = *natural_height;
+	*minimal_height = MIN(min_height, *natural_height);
 }
 
 
@@ -192,17 +214,9 @@ static GtkSizeRequestMode geany_wrap_label_get_request_mode(GtkWidget *widget)
 /* Sets the wrap width to the width allocated to us. */
 static void geany_wrap_label_size_allocate(GtkWidget *widget, GtkAllocation *alloc)
 {
-	GtkWidget *parent;
-
 	(* GTK_WIDGET_CLASS(geany_wrap_label_parent_class)->size_allocate)(widget, alloc);
 
 	geany_wrap_label_set_wrap_width(widget, alloc->width);
-
-	/* ask the parent to recompute our size, because it seems GTK size
-	 * caching is too aggressive */
-	parent = gtk_widget_get_parent(widget);
-	if (GTK_IS_CONTAINER(parent))
-		gtk_container_check_resize(GTK_CONTAINER(parent));
 }
 
 
