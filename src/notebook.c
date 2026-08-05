@@ -222,6 +222,7 @@ void notebook_move_editor_tab(GtkNotebook *src, gint page_num, GtkNotebook *dst,
 	g_object_unref(child);
 
 	gtk_notebook_set_tab_reorderable(dst, child, TRUE);
+	gtk_notebook_set_tab_detachable(dst, child, TRUE);
 	gtk_notebook_set_current_page(dst, new_page);
 	focused_editor_nb = dst;
 
@@ -1274,6 +1275,7 @@ gint notebook_new_tab(GeanyDocument *this)
 
 	/* enable tab DnD */
 	gtk_notebook_set_tab_reorderable(target_nb, vbox, TRUE);
+	gtk_notebook_set_tab_detachable(target_nb, vbox, TRUE);
 
 	return tabnum;
 }

@@ -4043,6 +4043,77 @@ void ui_component_free(GeanyComponent *comp)
 	g_free(comp);
 }
 
+/* Find a GeanyComponent by its widget across all panels.
+ * Returns NULL if no component tracks this widget. */
+static GeanyComponent *find_component_by_widget(GtkWidget *widget)
+{
+	for (GList *l = all_panels; l != NULL; l = l->next) {
+		GeanyPanel *p = (GeanyPanel *)l->data;
+		for (GList *cl = p->components; cl != NULL; cl = cl->next) {
+			GeanyComponent *c = (GeanyComponent *)cl->data;
+			if (c->widget == widget) return c;
+		}
+	}
+	return NULL;
+}
+
+
+/* Cross-panel DnD: called when a tab is dropped into a panel notebook.
+ * Handles both editor tabs (update focused_editor_nb) and component tabs
+ * (update GeanyComponent->parent tracking).  Connected to ALL panel notebooks. */
+static void on_cross_panel_page_added(GtkNotebook *notebook, GtkWidget *child,
+                                      guint page_num, gpointer user_data)
+{
+	GeanyPanel *dst_panel = (GeanyPanel *)user_data;
+	if (!dst_panel) return;
+
+	/* Keep the tab reorderable + detachable after a DnD move */
+	gtk_notebook_set_tab_reorderable(notebook, child, TRUE);
+	gtk_notebook_set_tab_detachable(notebook, child, TRUE);
+
+	if (g_object_get_data(G_OBJECT(child), "geany_document"))
+	{
+		/* Editor tab arrived via DnD — update editor notebook tracking */
+		notebook_register_editor_notebook(notebook);  /* no-op if already registered */
+	}
+	else
+	{
+		/* Component tab arrived via DnD — update parent tracking */
+		GeanyComponent *comp = find_component_by_widget(child);
+		if (comp && comp->parent != dst_panel)
+		{
+			if (comp->parent)
+				comp->parent->components = g_list_remove(comp->parent->components, comp);
+			comp->parent = dst_panel;
+			dst_panel->components = g_list_append(dst_panel->components, comp);
+		}
+	}
+
+	ui_layout_mark_unsaved();
+}
+
+
+/* Cross-panel DnD: called when a tab is removed from a panel notebook.
+ * Handles empty-panel cleanup.  Connected to ALL panel notebooks. */
+static void on_cross_panel_page_removed(GtkNotebook *notebook, GtkWidget *child,
+                                        guint page_num, gpointer user_data)
+{
+	GeanyPanel *src_panel = (GeanyPanel *)user_data;
+	if (!src_panel) return;
+
+	/* If source lost all editor tabs and is not the primary notebook, unregister */
+	if (g_object_get_data(G_OBJECT(child), "geany_document"))
+	{
+		if (notebook != GTK_NOTEBOOK(main_widgets.notebook)
+		    && !notebook_has_editor_tabs(notebook))
+			notebook_unregister_editor_notebook(notebook);
+	}
+
+	/* Check if the source panel is now empty and should be auto-cleaned */
+	ui_panel_check_empty(src_panel);
+}
+
+
 /* Callback for notebook "page-added" signal.
  * Auto-registers late-added pages (e.g. plugin tabs, VTE terminals) as
  * GeanyComponents so they receive our context-menu handling. */
@@ -4065,7 +4136,7 @@ static void on_panel_page_added(GtkNotebook *notebook, GtkWidget *child,
 	}
 
 	/* Also check all_panels in case the widget belongs to another panel
-	 * (e.g. during a move operation) */
+	 * (e.g. during a move operation or DnD) */
 	for (l = all_panels; l != NULL; l = l->next) {
 		GeanyPanel *p = (GeanyPanel *)l->data;
 		GList *cl;
@@ -4121,6 +4192,9 @@ static void on_panel_page_added(GtkNotebook *notebook, GtkWidget *child,
 	/* Register with the panel */
 	panel->components = g_list_append(panel->components, comp);
 
+	/* Keep the new tab detachable for cross-panel DnD */
+	gtk_notebook_set_tab_detachable(notebook, child, TRUE);
+
 	/* Apply any pending placement saved from a previous session (e.g. VTE terminal) */
 	if (pending_comp_placements && comp->name)
 	{
@@ -4152,6 +4226,16 @@ GeanyPanel *ui_panel_new(GtkWidget *notebook, gboolean is_editor_panel, const gc
 
 	/* Ensure tabs are always visible on panel notebooks */
 	gtk_notebook_set_show_tabs(GTK_NOTEBOOK(notebook), TRUE);
+
+	/* Enable cross-panel tab drag-and-drop for ALL panels.
+	 * All notebooks sharing the same group name allow inter-notebook tab DnD. */
+	gtk_notebook_set_group_name(GTK_NOTEBOOK(notebook), "geany-panels");
+
+	/* Connect cross-panel DnD housekeeping signals for all panels */
+	g_signal_connect(notebook, "page-added",
+	                 G_CALLBACK(on_cross_panel_page_added), panel);
+	g_signal_connect(notebook, "page-removed",
+	                 G_CALLBACK(on_cross_panel_page_removed), panel);
 
 	if (is_editor_panel) {
 		/* Register with notebook.c so it tracks this as an editor notebook */
@@ -4185,6 +4269,7 @@ void ui_panel_add_component(GeanyPanel *panel, GeanyComponent *comp)
 
 	gtk_notebook_append_page(GTK_NOTEBOOK(panel->notebook), comp->widget, comp->tab_label);
 	gtk_notebook_set_tab_reorderable(GTK_NOTEBOOK(panel->notebook), comp->widget, TRUE);
+	gtk_notebook_set_tab_detachable(GTK_NOTEBOOK(panel->notebook), comp->widget, TRUE);
 	gtk_widget_show_all(comp->widget);
 }
 
