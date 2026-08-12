@@ -4417,18 +4417,9 @@ void ui_panel_check_empty(GeanyPanel *panel)
 	/* Never destroy the primary predefined panels */
 	if (!panel || panel == panel_sidebar || panel == panel_editors || panel == panel_msgwindow) return;
 
-	/* Rescue any editor tabs that may be hosted here, to prevent sci widget destruction. */
-	if (panel->notebook && panel_editors &&
-	    panel->notebook != panel_editors->notebook &&
-	    notebook_has_editor_tabs(GTK_NOTEBOOK(panel->notebook)))
-	{
-		while (gtk_notebook_get_n_pages(GTK_NOTEBOOK(panel->notebook)) > 0)
-			notebook_move_editor_tab(GTK_NOTEBOOK(panel->notebook), 0,
-			                        GTK_NOTEBOOK(panel_editors->notebook), -1);
-	}
-
 	/* Panels persist even when empty — the user can close them explicitly
-	 * via the right-click context menu. */
+	 * via the right-click context menu.  Editor tab rescue is handled by
+	 * ui_panel_close_and_destroy() when the panel is actually closed. */
 }
 
 
