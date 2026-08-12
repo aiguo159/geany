@@ -1513,7 +1513,7 @@ static void replace_in_session(GeanyDocument *doc,
 			rep_count, file_count);
 
 	/* show which docs had replacements: */
-	gtk_notebook_set_current_page(GTK_NOTEBOOK(msgwindow.notebook), MSG_STATUS);
+	msgwin_focus_tab(MSG_STATUS);
 
 	ui_save_buttons_toggle(doc->changed);	/* update save all */
 }
@@ -1644,7 +1644,7 @@ fail:
 
 static void reset_msgwin(void)
 {
-	gtk_notebook_set_current_page(GTK_NOTEBOOK(msgwindow.notebook), MSG_MESSAGE);
+	msgwin_focus_tab(MSG_MESSAGE);
 	gtk_list_store_clear(msgwindow.store_msg);
 	// reset width after any long messages
 	gtk_tree_view_columns_autosize(GTK_TREE_VIEW(msgwindow.tree_msg));

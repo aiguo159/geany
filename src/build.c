@@ -736,7 +736,7 @@ static void build_spawn_cmd(GeanyDocument *doc, const gchar *cmd, const gchar *d
 	gtk_list_store_clear(msgwindow.store_compiler);
 	// reset width after any long error messages
 	gtk_tree_view_columns_autosize(GTK_TREE_VIEW(msgwindow.tree_compiler));
-	gtk_notebook_set_current_page(GTK_NOTEBOOK(msgwindow.notebook), MSG_COMPILER);
+	msgwin_focus_tab(MSG_COMPILER);
 	msgwin_compiler_add(COLOR_BLUE, _("%s (in directory: %s)"), cmd, utf8_working_dir);
 	g_free(utf8_working_dir);
 
@@ -883,7 +883,7 @@ static void build_run_cmd(GeanyDocument *doc, guint cmdindex)
 		}
 
 		/* show the VTE */
-		gtk_notebook_set_current_page(GTK_NOTEBOOK(msgwindow.notebook), MSG_VTE);
+		msgwin_focus_tab(MSG_VTE);
 		if (vte_config.vte) gtk_widget_grab_focus(vte_config.vte);
 		msgwin_show_hide(TRUE);
 
@@ -1045,11 +1045,11 @@ static void show_build_result_message(gboolean failure)
 		/* If msgwindow is hidden, user will want to display it to see the error */
 		if (! ui_prefs.msgwindow_visible)
 		{
-			gtk_notebook_set_current_page(GTK_NOTEBOOK(msgwindow.notebook), MSG_COMPILER);
+			msgwin_focus_tab(MSG_COMPILER);
 			msgwin_show_hide(TRUE);
 		}
 		else
-		if (gtk_notebook_get_current_page(GTK_NOTEBOOK(msgwindow.notebook)) != MSG_COMPILER)
+		if (!msgwin_is_tab_active(MSG_COMPILER))
 			ui_set_statusbar(FALSE, "%s", msg);
 	}
 	else
@@ -1057,7 +1057,7 @@ static void show_build_result_message(gboolean failure)
 		msg = _("Compilation finished successfully.");
 		msgwin_compiler_add_string(COLOR_BLUE, msg);
 		if (! ui_prefs.msgwindow_visible ||
-			gtk_notebook_get_current_page(GTK_NOTEBOOK(msgwindow.notebook)) != MSG_COMPILER)
+			!msgwin_is_tab_active(MSG_COMPILER))
 				ui_set_statusbar(FALSE, "%s", msg);
 	}
 }
@@ -1635,7 +1635,7 @@ static void on_build_next_error(GtkWidget *menuitem, gpointer user_data)
 	if (ui_tree_view_find_next(GTK_TREE_VIEW(msgwindow.tree_compiler),
 		msgwin_goto_compiler_file_line))
 	{
-		gtk_notebook_set_current_page(GTK_NOTEBOOK(msgwindow.notebook), MSG_COMPILER);
+		msgwin_focus_tab(MSG_COMPILER);
 	}
 	else
 		ui_set_statusbar(FALSE, _("No more build errors."));
@@ -1647,7 +1647,7 @@ static void on_build_previous_error(GtkWidget *menuitem, gpointer user_data)
 	if (ui_tree_view_find_previous(GTK_TREE_VIEW(msgwindow.tree_compiler),
 		msgwin_goto_compiler_file_line))
 	{
-		gtk_notebook_set_current_page(GTK_NOTEBOOK(msgwindow.notebook), MSG_COMPILER);
+		msgwin_focus_tab(MSG_COMPILER);
 	}
 	else
 		ui_set_statusbar(FALSE, _("No more build errors."));

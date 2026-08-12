@@ -173,6 +173,78 @@ void msgwin_finalize(void)
 }
 
 
+/* Map a MSG_* tab number to the widget that should be focused.
+ * Returns the content widget (tree view, scribble, or VTE). */
+static GtkWidget *msgwin_tabnum_to_widget(gint tabnum)
+{
+	switch (tabnum)
+	{
+		case MSG_STATUS:   return msgwindow.tree_status;
+		case MSG_COMPILER: return msgwindow.tree_compiler;
+		case MSG_MESSAGE:  return msgwindow.tree_msg;
+		case MSG_SCRATCH:  return msgwindow.scribble;
+#ifdef HAVE_VTE
+		case MSG_VTE:      return (vte_info.have_vte) ? vte_config.vte : NULL;
+#endif
+		default:           return NULL;
+	}
+}
+
+
+/* Map a MSG_* tab number to the GeanyComponent tracking it.
+ * VTE terminals are not tracked as GeanyComponents — returns NULL for MSG_VTE. */
+static GeanyComponent *msgwin_tabnum_to_comp(gint tabnum)
+{
+	switch (tabnum)
+	{
+		case MSG_STATUS:   return comp_status;
+		case MSG_COMPILER: return comp_compiler;
+		case MSG_MESSAGE:  return comp_messages;
+		case MSG_SCRATCH:  return comp_scribble;
+		default:           return NULL;
+	}
+}
+
+
+/* Switch the correct notebook to show the page containing the given component.
+ * In the new panel system, components can live in any panel notebook at any
+ * page position, so we must look up the component's actual parent notebook
+ * rather than relying on msgwindow.notebook and hardcoded MSG_* indices. */
+void msgwin_focus_tab(gint tabnum)
+{
+	GeanyComponent *comp = msgwin_tabnum_to_comp(tabnum);
+	if (comp && comp->parent && comp->parent->notebook)
+	{
+		GtkNotebook *nb = GTK_NOTEBOOK(comp->parent->notebook);
+		gint page = gtk_notebook_page_num(nb, comp->widget);
+		if (page >= 0)
+			gtk_notebook_set_current_page(nb, page);
+		return;
+	}
+
+	/* Fallback for VTE or if component tracking is unavailable:
+	 * use the legacy msgwindow.notebook with the hardcoded index. */
+	gtk_notebook_set_current_page(GTK_NOTEBOOK(msgwindow.notebook), tabnum);
+}
+
+
+/* Check whether the given MSG_* tab is currently the active page in its notebook.
+ * Returns TRUE if it is, FALSE otherwise. */
+gboolean msgwin_is_tab_active(gint tabnum)
+{
+	GeanyComponent *comp = msgwin_tabnum_to_comp(tabnum);
+	if (comp && comp->parent && comp->parent->notebook)
+	{
+		GtkNotebook *nb = GTK_NOTEBOOK(comp->parent->notebook);
+		gint page = gtk_notebook_page_num(nb, comp->widget);
+		return (page >= 0 && gtk_notebook_get_current_page(nb) == page);
+	}
+
+	/* Fallback for VTE / legacy */
+	return (gtk_notebook_get_current_page(GTK_NOTEBOOK(msgwindow.notebook)) == tabnum);
+}
+
+
 static gboolean on_msgwin_key_press_event(GtkWidget *widget, GdkEventKey *event, gpointer data)
 {
 	gboolean enter_or_return = ui_is_keyval_enter_or_return(event->keyval);
@@ -564,7 +636,7 @@ void msgwin_status_add_string(const gchar *string)
 
 		gtk_tree_view_scroll_to_cell(GTK_TREE_VIEW(msgwindow.tree_status), path, NULL, FALSE, 0.0, 0.0);
 		if (prefs.switch_to_status)
-			gtk_notebook_set_current_page(GTK_NOTEBOOK(msgwindow.notebook), MSG_STATUS);
+			msgwin_focus_tab(MSG_STATUS);
 		gtk_tree_path_free(path);
 	}
 }
@@ -1334,25 +1406,13 @@ static gboolean on_msgwin_button_press_event(GtkWidget *widget, GdkEventButton *
 GEANY_API_SYMBOL
 void msgwin_switch_tab(gint tabnum, gboolean show)
 {
-	GtkWidget *widget = NULL;	/* widget to focus */
-
-	switch (tabnum)
-	{
-		case MSG_SCRATCH: widget = msgwindow.scribble; break;
-		case MSG_COMPILER: widget = msgwindow.tree_compiler; break;
-		case MSG_STATUS: widget = msgwindow.tree_status; break;
-		case MSG_MESSAGE: widget = msgwindow.tree_msg; break;
-#ifdef HAVE_VTE
-		case MSG_VTE: widget = (vte_info.have_vte) ? vte_config.vte : NULL; break;
-#endif
-		default: break;
-	}
+	GtkWidget *widget = msgwin_tabnum_to_widget(tabnum);
 
 	/* the msgwin must be visible before we switch to the VTE page so that
 	 * the font settings are applied on realization */
 	if (show)
 		msgwin_show_hide(TRUE);
-	gtk_notebook_set_current_page(GTK_NOTEBOOK(msgwindow.notebook), tabnum);
+	msgwin_focus_tab(tabnum);
 	if (show && widget)
 		gtk_widget_grab_focus(widget);
 }

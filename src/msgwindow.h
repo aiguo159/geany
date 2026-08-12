@@ -95,6 +95,9 @@ void msgwin_finalize(void);
 
 void msgwin_show_hide(gboolean show);
 
+void msgwin_focus_tab(gint tabnum);
+gboolean msgwin_is_tab_active(gint tabnum);
+
 void msgwin_show_hide_tabs(void);
 
 
