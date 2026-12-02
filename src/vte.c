@@ -132,6 +132,7 @@ struct VteFunctions
 	gboolean (*vte_terminal_get_has_selection) (VteTerminal *terminal);
 	void (*vte_terminal_copy_clipboard) (VteTerminal *terminal);
 	void (*vte_terminal_paste_clipboard) (VteTerminal *terminal);
+	void (*vte_terminal_paste_primary) (VteTerminal *terminal);
 	void (*vte_terminal_set_color_foreground) (VteTerminal *terminal, const GdkColor *foreground);
 	void (*vte_terminal_set_color_bold) (VteTerminal *terminal, const GdkColor *foreground);
 	void (*vte_terminal_set_color_background) (VteTerminal *terminal, const GdkColor *background);
@@ -836,7 +837,18 @@ static gboolean vte_button_pressed(GtkWidget *widget, GdkEventButton *event, gpo
 	}
 	else if (event->button == 2)
 	{
+		/* make this terminal the active one so actions target it */
+		vte_config.vte  = tab->vte;
+		vte_config.menu = tab->menu;
 		gtk_widget_grab_focus(widget);
+		if (event->type == GDK_BUTTON_PRESS)
+		{
+			if (vf->vte_terminal_paste_primary != NULL)
+				vf->vte_terminal_paste_primary(VTE_TERMINAL(widget));
+			else
+				vf->vte_terminal_paste_clipboard(VTE_TERMINAL(widget));
+		}
+		return TRUE;
 	}
 	return FALSE;
 }
@@ -910,6 +922,7 @@ static gboolean vte_register_symbols(GModule *mod)
 	BIND_REQUIRED_SYMBOL(vte_terminal_get_has_selection);
 	BIND_REQUIRED_SYMBOL(vte_terminal_copy_clipboard);
 	BIND_REQUIRED_SYMBOL(vte_terminal_paste_clipboard);
+	BIND_SYMBOL(vte_terminal_paste_primary);
 
 	if (vte_is_2_91())
 	{
