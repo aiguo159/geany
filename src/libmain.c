@@ -1183,6 +1183,7 @@ gint main_lib(gint argc, gchar **argv)
 
 	encodings_init();
 	editor_init();
+	dialogs_init();
 
 	/* init stash groups before loading keyfile */
 	configuration_init();
@@ -1367,6 +1368,7 @@ static gboolean do_main_quit(void)
 	symbols_finalize();
 	project_finalize();
 	editor_finalize();
+	dialogs_finalize();
 	editor_snippets_free();
 	encodings_finalize();
 	toolbar_finalize();

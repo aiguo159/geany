@@ -34,6 +34,7 @@
 #include "encodings.h"
 #include "encodingsprivate.h"
 #include "filetypes.h"
+#include "geanyobject.h"
 #include "main.h"
 #include "support.h"
 #include "utils.h"
@@ -73,6 +74,10 @@ static struct FileSelState
 		gboolean show_hidden;
 		gboolean more_options_visible;
 	} open;
+	struct
+	{
+		gchar *dir;
+	} save;
 }
 filesel_state = {
 	{
@@ -81,8 +86,26 @@ filesel_state = {
 		-1, /* default filetype is detect from extension */
 		FALSE,
 		FALSE
+	},
+	{
+		NULL
 	}
 };
+
+
+static gboolean is_valid_dir(const gchar *utf8_dir)
+{
+	gchar *locale_dir;
+	gboolean result;
+
+	if (EMPTY(utf8_dir) || !g_path_is_absolute(utf8_dir))
+		return FALSE;
+
+	locale_dir = utils_get_locale_from_utf8(utf8_dir);
+	result = g_file_test(locale_dir, G_FILE_TEST_IS_DIR);
+	g_free(locale_dir);
+	return result;
+}
 
 
 static gint filetype_combo_box_get_active_filetype(GtkComboBox *combo);
@@ -602,6 +625,11 @@ static gboolean save_as_dialog_handle_response(GeanyDocument *doc,
 
 			utf8_filename = utils_get_utf8_from_locale(new_filename);
 			success = handle_save_as(doc, utf8_filename, rename_file);
+			if (success)
+			{
+				gchar *dir = g_path_get_dirname(utf8_filename);
+				SETPTR(filesel_state.save.dir, dir);
+			}
 			g_free(utf8_filename);
 			break;
 		}
@@ -650,8 +678,12 @@ static GtkFileChooser *create_save_file_dialog(GeanyDocument *doc)
 	gtk_file_chooser_set_do_overwrite_confirmation(dialog, TRUE);
 	gtk_file_chooser_set_local_only(dialog, FALSE);
 
-	/* set the folder by default to the project base dir or the global pref for opening files */
-	initdir = utils_get_default_dir_utf8();
+	/* set the folder by default to the last save action's dir, or project base dir, or the global pref for opening files */
+	if (is_valid_dir(filesel_state.save.dir))
+		initdir = filesel_state.save.dir;
+	else
+		initdir = utils_get_default_dir_utf8();
+
 	if (initdir)
 	{
 		gchar *linitdir = utils_get_locale_from_utf8(initdir);
@@ -1435,4 +1467,62 @@ gint dialogs_show_prompt(GtkWidget *parent,
 				string, extra_text);
 	g_free(string);
 	return result;
+}
+
+
+static void on_document_save(G_GNUC_UNUSED GObject *object, GeanyDocument *doc, G_GNUC_UNUSED gpointer user_data)
+{
+	if (doc != NULL && doc->file_name != NULL && g_path_is_absolute(doc->file_name))
+	{
+		gchar *dir = g_path_get_dirname(doc->file_name);
+		SETPTR(filesel_state.save.dir, dir);
+	}
+}
+
+
+static void on_load_settings(G_GNUC_UNUSED GObject *object, GKeyFile *config, G_GNUC_UNUSED gpointer user_data)
+{
+	gchar *last_dir = utils_get_setting_string(config, PACKAGE, "last_save_path", NULL);
+	if (last_dir != NULL)
+	{
+		if (is_valid_dir(last_dir))
+			SETPTR(filesel_state.save.dir, last_dir);
+		else
+			g_free(last_dir);
+	}
+}
+
+
+static void on_save_settings(G_GNUC_UNUSED GObject *object, GKeyFile *config, G_GNUC_UNUSED gpointer user_data)
+{
+	if (filesel_state.save.dir != NULL)
+		g_key_file_set_string(config, PACKAGE, "last_save_path", filesel_state.save.dir);
+}
+
+
+static void on_project_open(G_GNUC_UNUSED GObject *object, G_GNUC_UNUSED GKeyFile *config, G_GNUC_UNUSED gpointer user_data)
+{
+	SETPTR(filesel_state.save.dir, NULL);
+}
+
+
+static void on_project_close(G_GNUC_UNUSED GObject *object, G_GNUC_UNUSED gpointer user_data)
+{
+	SETPTR(filesel_state.save.dir, NULL);
+}
+
+
+void dialogs_init(void)
+{
+	g_signal_connect(geany_object, "document-save", G_CALLBACK(on_document_save), NULL);
+	g_signal_connect(geany_object, "load-settings", G_CALLBACK(on_load_settings), NULL);
+	g_signal_connect(geany_object, "save-settings", G_CALLBACK(on_save_settings), NULL);
+	g_signal_connect(geany_object, "project-open", G_CALLBACK(on_project_open), NULL);
+	g_signal_connect(geany_object, "project-close", G_CALLBACK(on_project_close), NULL);
+}
+
+
+void dialogs_finalize(void)
+{
+	SETPTR(filesel_state.save.dir, NULL);
 }

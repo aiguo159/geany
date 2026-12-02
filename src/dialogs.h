@@ -83,6 +83,9 @@ void dialogs_show_msgbox_with_secondary(GtkMessageType type, const gchar *text, 
 gint dialogs_file_chooser_run(GtkFileChooser *dialog);
 void dialogs_file_chooser_destroy(GtkFileChooser *dialog);
 
+void dialogs_init(void);
+void dialogs_finalize(void);
+
 #endif /* GEANY_PRIVATE */
 
 G_END_DECLS
