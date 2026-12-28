@@ -1,0 +1,69 @@
+#
+# Builds Geany on macOS (Apple silicon) with the libraries of Homebrew, and
+# runs its tests.  The app bundle of the releases is made separately, see
+# https://github.com/geany/geany-osx
+
+name: macOS Build
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+# cancel already running builds of the same branch or pull request
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+
+jobs:
+  macos:
+    name: macOS Meson Build
+    runs-on: macos-latest
+
+    env:
+      GEANY_INSTALLATION_PATH: ${{ github.workspace }}/_geany_install
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: |
+          brew install \
+            adwaita-icon-theme \
+            docutils \
+            gettext \
+            gtk+3 \
+            gtk-mac-integration \
+            meson
+
+      - name: Configure
+        run: |
+          meson setup _build --prefix="$GEANY_INSTALLATION_PATH" -Dmac-integration=enabled
+
+      - name: Build
+        run: meson compile -C _build
+
+      - name: Run Tests
+        run: meson test -C _build --print-errorlogs
+
+      - name: Test installed Geany
+        run: |
+          meson install -C _build --quiet
+          "$GEANY_INSTALLATION_PATH/bin/geany" --version
+
+      - name: Upload test logs
+        uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: geany-macos-test-logs
+          path: _build/meson-logs
+          retention-days: 3
