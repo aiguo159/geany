@@ -1,0 +1,60 @@
+#
+# Builds Geany on Windows (MSYS2, UCRT64) with Meson and runs the unit tests.
+#
+# windows-msys2-build.yml builds the installer, but doesn't run them.
+
+name: Windows Tests
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+# cancel already running builds of the same branch or pull request
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  windows-tests:
+    name: Windows Tests
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      # The tests compare files byte by byte
+      - name: Keep the line endings of the sources
+        shell: cmd
+        run: git config --global core.autocrlf false
+
+      - name: Checkout Geany
+        uses: actions/checkout@v7
+
+      - name: Setup MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: |
+            diffutils
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-gettext-tools
+            mingw-w64-ucrt-x86_64-gtk3
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-python-docutils
+
+      - name: Configure
+        run: meson setup _build --prefix=/opt -Dlibdir=lib
+
+      - name: Build
+        run: meson compile -C _build
+
+      - name: Run Tests
+        run: meson test -C _build --print-errorlogs
