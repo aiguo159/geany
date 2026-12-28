@@ -39,5 +39,6 @@ tagfile="$TMPDIR/test.${source##*.}.tags"
 outfile="$TMPDIR/test.${source##*.}.out"
 
 "$GEANY" -c "$CONFDIR" -P -g "$tagfile" "$source" "$@" || exit 1
-cat "$tagfile" | "$PRINTER" > "$outfile" || exit 3
+# (on Windows, Geany writes the tag file with CRLF line ends)
+tr -d '\r' < "$tagfile" | "$PRINTER" > "$outfile" || exit 3
 diff -u "$result" "$outfile" || exit 2

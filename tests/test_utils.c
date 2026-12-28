@@ -292,6 +292,16 @@ static gboolean strv_eq(gchar **strv1, gchar **strv2)
 	}
 }
 
+/* The file names (with /) with the directory separators of the platform */
+static gchar **native_dir_seps(gchar **names)
+{
+	for (gchar **name = names; *name; name++)
+		g_strdelimit(*name, "/", G_DIR_SEPARATOR);
+	return names;
+}
+
+#define utils_strv_new(...) native_dir_seps((utils_strv_new)(__VA_ARGS__))
+
 static void test_utils_strv_shorten_file_list(void)
 {
 	gchar **data, **expected, **result;
@@ -408,6 +418,8 @@ static void test_utils_strv_shorten_file_list(void)
 	g_strfreev(result);
 	g_strfreev(data);
 }
+
+#undef utils_strv_new
 
 static void test_utils_get_initials(void)
 {

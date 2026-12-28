@@ -13,6 +13,12 @@
 
 #define SIDEBAR_TEST_ADD(path, func) g_test_add_func("/sidebar/" path, func);
 
+/* The file name (with /) with the directory separators of the platform */
+static gchar *native_dir_seps(const gchar *file_name)
+{
+	return g_strdelimit(g_strdup(file_name), "/", G_DIR_SEPARATOR);
+}
+
 static void openfiles_add(const gchar **file_names)
 {
 	const gchar *file;
@@ -22,7 +28,7 @@ static void openfiles_add(const gchar **file_names)
 		GeanyDocument *doc = g_new0(GeanyDocument, 1);
 
 		doc->priv = g_new0(GeanyDocumentPrivate, 1);
-		doc->file_name = strdup(file);
+		doc->file_name = native_dir_seps(file);
 
 		sidebar_openfiles_add(doc);
 	}
@@ -66,7 +72,14 @@ static void do_test_sidebar_openfiles(const gchar **test_data, const gchar **exp
 	gtk_tree_model_foreach(GTK_TREE_MODEL(store), tree_count_cb, (gpointer) &count);
 	data = g_new0(gchar *, count + 1);
 	gtk_tree_model_foreach(GTK_TREE_MODEL(store), tree_strings_cb, (gpointer) data);
-	g_assert_true(g_strv_equal(expected, (const gchar * const *) data));
+	g_assert_cmpint(count, ==, g_strv_length((gchar **) expected));
+	for (int i = 0; i < count; i++)
+	{
+		gchar *name = native_dir_seps(expected[i]);
+
+		g_assert_cmpstr(data[i], ==, name);
+		g_free(name);
+	}
 #else
 	g_test_skip("Need g_strv_equal(), since GLib 2.60");
 #endif
