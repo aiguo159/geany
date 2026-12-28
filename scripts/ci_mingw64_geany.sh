@@ -71,6 +71,15 @@ ARCH="ucrt-x86_64"
 MINGW_ARCH="ucrt64"
 HOST="x86_64-w64-mingw32ucrt"
 export LDFLAGS="-static-libgcc ${LDFLAGS}"
+# The C++ runtime of this compiler, linked statically: the bundled
+# libstdc++-6.dll is MSYS2's (another GCC, with native TLS), without the
+# emulated TLS symbols that libgeany imports (__emutls_v._ZSt11__once_call
+# of std::call_once in Scintilla), so Geany did not start ("The procedure
+# entry point ... could not be located").  libtool links C++ libraries with
+# -nostdlib and its own -lstdc++, so -static-libstdc++ has no effect; the
+# archive before that -lstdc++ resolves the C++ symbols instead, and the
+# DLL is not imported.
+export LIBS="$(${HOST}-g++ -print-file-name=libstdc++.a) ${LIBS}"
 export PKG_CONFIG_SYSROOT_DIR="/windows"
 export PKG_CONFIG_PATH="${PKG_CONFIG_SYSROOT_DIR}/${MINGW_ARCH}/lib/pkgconfig/"
 export NOCONFIGURE=1
