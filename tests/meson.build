@@ -371,10 +371,13 @@ ctags_tests = [
 	'ctags/wp-guest.php.tags'
 ]
 
-runner = find_program('ctags/runner.sh')
+# (On Windows, the "#!/bin/bash" of the script would start the bash of WSL, which
+# is in the system directory, rather than the one in PATH.)
+bash = find_program('bash')
+runner = files('ctags/runner.sh')
 foreach t : ctags_tests
-	test(t, runner,
-	     args: [join_paths(meson.project_build_root(), 'geany'), files(t)],
+	test(t, bash,
+	     args: [runner, join_paths(meson.project_build_root(), 'geany'), files(t)],
 	     env: ['top_srcdir='+meson.project_source_root(), 'top_builddir=' + meson.project_build_root()])
 endforeach
 
@@ -383,8 +386,8 @@ process_order_sources = files([
 	'ctags/process_order_1.h',
 	'ctags/process_order_2.h'
 ])
-test('ctags/processing-order', runner,
-     args: [join_paths(meson.project_build_root(), 'geany'), '--result', process_order_sources],
+test('ctags/processing-order', bash,
+     args: [runner, join_paths(meson.project_build_root(), 'geany'), '--result', process_order_sources],
      env: ['top_srcdir='+meson.project_source_root(), 'top_builddir='+meson.project_build_root()])
 test('utils', executable('test_utils', 'test_utils.c', dependencies: test_deps))
 test('sidebar', executable('test_sidebar', 'test_sidebar.c', dependencies: test_deps))
