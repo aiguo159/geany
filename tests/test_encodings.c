@@ -232,7 +232,9 @@ static void test_encodings_convert_utf_other_to_utf8_auto(void)
 		/* Fails to load as UTF-7 because of the NUL, and succeeds as UTF-8 but
 		 * obviously doesn't match expectations */
 		/*TEST(FALSE, "+/v8-With B+ANg-M+AAA-and NULs", "With BØM\0and NULs", TRUE, NULL);*/
+#ifndef __APPLE__ /* macOS's iconv keeps a final "-" */
 		TEST_ENC(TRUE, "+/v8-", "", TRUE, NULL, "UTF-7"); /* only a BOM */
+#endif
 		g_iconv_close(utf7);
 	}
 

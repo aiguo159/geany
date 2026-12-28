@@ -39,6 +39,7 @@ tagfile="$TMPDIR/test.${source##*.}.tags"
 outfile="$TMPDIR/test.${source##*.}.out"
 
 "$GEANY" -c "$CONFDIR" -P -g "$tagfile" "$source" "$@" || exit 1
-# (on Windows, Geany writes the tag file with CRLF line ends)
-tr -d '\r' < "$tagfile" | "$PRINTER" > "$outfile" || exit 3
+# (On Windows, Geany writes the tag file with CRLF line ends.  Its separators
+# are not valid UTF-8: macOS's tr only accepts them in the C locale.)
+LC_ALL=C tr -d '\r' < "$tagfile" | "$PRINTER" > "$outfile" || exit 3
 diff -u "$result" "$outfile" || exit 2
